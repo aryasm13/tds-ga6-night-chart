@@ -1,5 +1,5 @@
 EXTRACTION SCRIPT AND AGENT INSTRUCTIONS
-Generated 2026-12-12 22:39:03 IST for: initial setup, before any chart opened
+Generated 2026-12-12 22:43:57 IST for: initial setup, before any chart opened
 
 Reproduce: put your exam email and quizSign in _private/config.json, then run
     python watch.py            # polls every 30 s and solves when a chart opens
@@ -74,6 +74,11 @@ Best result so far: {{BEST}}
     python watch.py --once     print the current status and chart history, then exit
     python watch.py --keep     keep watching even after full marks
 
+On GitHub Actions (the backup watcher) it runs as
+    python watch.py --no-agent --max-seconds 20700 --head-start 60
+so it hands over to the next queued run before the 6-hour job limit and gives the laptop a minute's
+head start on each window.
+
 While it runs, Windows is asked not to sleep (lid-close and power-button sleep still apply), and
 _private/heartbeat.json shows the last poll. Everything is logged to _private/watch.log.
 """
@@ -89,7 +94,7 @@ import subprocess
 import sys
 import time
 
-from common import HERE, PRIVATE, AuthError, get_status, load_config, log, parse_deadline, seconds_left, set_log_config, stamp, write_json
+from common import GA6_END, HERE, PRIVATE, AuthError, get_status, load_config, log, now_ist, parse_deadline, redact, seconds_left, set_log_config, stamp, write_json
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -125,10 +130,25 @@ def main() -> None:
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--interval", type=float, default=30.0)
+    ap.add_argument("--no-agent", action="store_true", help="never start the Claude Code fallback")
+    ap.add_argument("--max-seconds", type=float, default=0, help="exit after this long when idle (0 = never)")
+    ap.add_argument("--head-start", type=float, default=0, help="wait this long after a window opens before solving")
+    ap.add_argument("--needed", action="store_true", help="print todo=true/false (for GitHub Actions) and exit")
     args = ap.parse_args()
 
     cfg = load_config()
     set_log_config(cfg)
+    if args.needed:
+        todo = now_ist() < GA6_END
+        try:
+            todo = todo and float(get_status(cfg).get("score") or 0) < 1
+        except AuthError as exc:
+            print(f"sign-in rejected: {redact(str(exc), cfg)}", file=sys.stderr)
+            todo = False
+        except Exception as exc:  # a network blip shouldn't skip a whole run
+            print(f"status check failed: {redact(str(exc), cfg)}", file=sys.stderr)
+        print(f"todo={'true' if todo else 'false'}")
+        return
     if args.once:
         st = get_status(cfg)
         print(describe(st))
@@ -139,11 +159,19 @@ def main() -> None:
 
     log(f"watcher started (every {args.interval:.0f}s). Keep this window open and the laptop awake and online.")
     runs = collections.Counter()
+    first_seen: dict[str, float] = {}
     last = None
     auth_failures = 0
+    began = time.monotonic()
     while True:
         keep_awake()
         started = time.monotonic()
+        if args.max_seconds and started - began > args.max_seconds:
+            log("time limit reached; exiting so the next run can take over")
+            break
+        if now_ist() > GA6_END:
+            log("GA6 has closed; stopping")
+            break
         try:
             st = get_status(cfg)
             auth_failures = 0
@@ -174,12 +202,18 @@ def main() -> None:
             deadline = parse_deadline(st)
             window = str(st.get("deadline"))
             left = seconds_left(deadline)
-            if runs[window] < MAX_RUNS_PER_WINDOW and left > 60:
+            first_seen.setdefault(window, time.monotonic())
+            waited = time.monotonic() - first_seen[window]
+            if waited < args.head_start:
+                log(f"chart open; waiting {args.head_start - waited:.0f}s more before solving (head start for the other watcher)")
+            elif runs[window] < MAX_RUNS_PER_WINDOW and left > 60:
                 runs[window] += 1
                 log(f"chart open: solving (attempt {runs[window]} for this window, {left:.0f}s left)")
                 cmd = [sys.executable, str(HERE / "solve.py")]
                 if deadline:
                     cmd += ["--deadline", deadline.isoformat()]
+                if args.no_agent:
+                    cmd.append("--no-agent")
                 try:
                     subprocess.run(cmd, cwd=HERE, timeout=max(120, left + 90))
                 except subprocess.TimeoutExpired:
@@ -592,6 +626,7 @@ class Capture:
         return self.budget - (time.monotonic() - self.t0)
 
     def note(self, msg: str) -> None:
+        msg = re.sub(r"\?[^\s'\"]*", "?...", msg)  # URLs carry the email and quizSign in their query
         self.events.append(f"{time.monotonic() - self.t0:6.1f}s {msg}")
         print(f"  [capture {time.monotonic() - self.t0:5.1f}s] {msg}", flush=True)
 
@@ -901,7 +936,7 @@ class Capture:
             page.on("pageerror", lambda e: self.console.append({"type": "pageerror", "text": str(e)[:2000]}))
 
             resp = await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-            self.note(f"loaded HTTP {resp.status if resp else '?'} {page.url[:60]}")
+            self.note(f"loaded HTTP {resp.status if resp else '?'} {urllib.parse.urlparse(page.url).path}")
             ctype = (resp.headers.get("content-type", "") if resp else "")
             if resp and "json" in ctype:
                 try:
@@ -2170,7 +2205,6 @@ def build(cap: dict, run_dir: pathlib.Path | None = None) -> dict:
             for code, value, approx in pairs_in_text(line, code_re):
                 if not approx:
                     text_votes[code][value] += 1
-        axis_codes |= label_pairs(els, code_re, text_votes=None, out_votes=None)
     # canvas static texts: axis codes and value labels by x position
     canvas_labels = collections.defaultdict(list)
     for e in logs:
@@ -2265,10 +2299,6 @@ def build(cap: dict, run_dir: pathlib.Path | None = None) -> dict:
     }
 
 
-def label_pairs(els, code_re, text_votes=None, out_votes=None) -> set[str]:
-    return {el["own"].strip() for el in els if el.get("own") and el.get("vis") and code_re.fullmatch(el["own"].strip())}
-
-
 def _align(texts: list[dict], code_re: re.Pattern, votes) -> None:
     """Value labels (e.g. "$12,345" above a bar) paired with the x-axis label in the same column."""
     codes = [t for t in texts if code_re.fullmatch((t.get("s") or "").strip())]
@@ -2326,6 +2356,7 @@ The repo is created with `gh` on first use and cloned into _private/report-repo 
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -2335,7 +2366,8 @@ import requests
 
 from common import HERE, PRIVATE, UA, log, secrets, stamp
 
-REPO_DIR = PRIVATE / "report-repo"
+# On GitHub Actions the workflow checks the report repo out itself and points REPORT_REPO_DIR at it.
+REPO_DIR = pathlib.Path(os.environ["REPORT_REPO_DIR"]) if os.environ.get("REPORT_REPO_DIR") else PRIVATE / "report-repo"
 EXTRACT_FILES = ["agent_prompt.md", "watch.py", "solve.py", "extract.py", "hooks.js", "introspect.js", "parse.py", "publish.py", "submit_report.py", "common.py"]
 TOKEN_RE = re.compile(r"quizSign=[A-Za-z0-9._~%+/=-]{12,}")
 
@@ -2386,7 +2418,11 @@ def readme(report: dict | None, note: str) -> str:
         "5. `publish.py` commits `report.json` here and the permalink is submitted. If a value is still wrong, a",
         "   Claude Code agent takes over with the captures and the grader's feedback (`agent_prompt.md`).",
         "",
-        "`extract.txt` holds the full extraction code and the agent instructions for this commit.",
+        "In case the laptop is asleep, `.github/workflows/watch.yml` runs the same watcher on GitHub Actions",
+        "(without the AI fallback) and gives the laptop a one-minute head start on each window.",
+        "",
+        "`extract.txt` holds the full extraction code and the agent instructions for this commit. The code lives",
+        "in [aryasm13/tds](https://github.com/aryasm13/tds/tree/main/GA6/02).",
         "",
     ]
     if report:
@@ -2578,6 +2614,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import urllib.parse
@@ -2596,6 +2633,7 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 DEFAULT_REPORT_REPO = "aryasm13/tds-ga6-night-chart"
+GA6_END = dt.datetime(2026, 12, 21, 0, 0, tzinfo=IST)  # GA6 closes Sun 20 Dec 2026, 23:59:59 IST
 
 
 class AuthError(RuntimeError):
@@ -2603,6 +2641,13 @@ class AuthError(RuntimeError):
 
 
 def load_config() -> dict:
+    """_private/config.json, or the NIGHT_CHART_EMAIL / NIGHT_CHART_QUIZSIGN env vars (GitHub Actions secrets)."""
+    if os.environ.get("NIGHT_CHART_EMAIL") and os.environ.get("NIGHT_CHART_QUIZSIGN"):
+        return {
+            "email": os.environ["NIGHT_CHART_EMAIL"].strip(),
+            "quizSign": os.environ["NIGHT_CHART_QUIZSIGN"].strip(),
+            "report_repo": os.environ.get("NIGHT_CHART_REPORT_REPO") or DEFAULT_REPORT_REPO,
+        }
     if not CONFIG_PATH.exists():
         sys.exit(f"Missing {CONFIG_PATH}. Export it from the exam page first (see README.md).")
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -2620,9 +2665,10 @@ def secrets(cfg: dict) -> list[str]:
 
 
 def redact(text: str, cfg: dict | None) -> str:
-    if not cfg or not isinstance(text, str):
+    if not isinstance(text, str):
         return text
-    for s in secrets(cfg):
+    text = re.sub(r"(email|quizSign)=[^&\s'\"]*", r"\1=<redacted>", text)  # even partial or truncated ones
+    for s in secrets(cfg) if cfg else []:
         text = text.replace(s, "<redacted>")
     return text
 

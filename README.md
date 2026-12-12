@@ -13,4 +13,8 @@ at odd hours for a short time. There is no CSV, so an agent on my laptop does it
 5. `publish.py` commits `report.json` here and the permalink is submitted. If a value is still wrong, a
    Claude Code agent takes over with the captures and the grader's feedback (`agent_prompt.md`).
 
-`extract.txt` holds the full extraction code and the agent instructions for this commit.
+In case the laptop is asleep, `.github/workflows/watch.yml` runs the same watcher on GitHub Actions
+(without the AI fallback) and gives the laptop a one-minute head start on each window.
+
+`extract.txt` holds the full extraction code and the agent instructions for this commit. The code lives
+in [aryasm13/tds](https://github.com/aryasm13/tds/tree/main/GA6/02).
