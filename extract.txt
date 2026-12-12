@@ -1,0 +1,2742 @@
+EXTRACTION SCRIPT AND AGENT INSTRUCTIONS
+Generated 2026-12-12 22:39:03 IST for: initial setup, before any chart opened
+
+Reproduce: put your exam email and quizSign in _private/config.json, then run
+    python watch.py            # polls every 30 s and solves when a chart opens
+    python solve.py --url URL  # or run the extraction once on a chart URL
+Requirements: Python 3.11+, `pip install playwright requests`, `python -m playwright install chromium`,
+and the GitHub CLI signed in. The fallback agent is Claude Code (`claude -p`) given agent_prompt.md.
+
+===== agent_prompt.md =====
+You are running unattended on a student's laptop while they sleep. Finish one task before a hard
+deadline: {{DEADLINE}} ({{SECONDS_LEFT}} seconds from now). Work fast. Partial progress beats none.
+
+## Task
+
+An exam page shows an interactive chart of daily revenue. Find:
+- the assignment ID shown on the chart, and
+- the exact revenue in whole dollars for every date code on the chart (codes exactly as the chart writes them, e.g. D01).
+
+Write them to a JSON file, then publish and grade it with:
+
+    python "{{TOOLS}}/submit_report.py" "{{RUN}}/agent/report.json" --run "{{RUN}}" --note "<one line: how you got the values>"
+
+where report.json is `{"assignment": "<ID>", "values": {"D01": 12345, "D02": 67890}}`.
+It commits the report to the student's public GitHub repo, submits the permalink, and prints
+`{"correct", "total", "score"}`. Missing or wrong dates score zero. You may resubmit until the
+deadline and the best score counts. Stop as soon as `correct == total`.
+
+## Already done (all in {{RUN}})
+
+- `chart_url.txt`: the chart link. **It signs the student in. Never print it in your replies, never publish it,
+  never put it in report.json or the --note.** Read it from the file inside your scripts.
+- `capture.json`: an automatic capture. `frames_pre`/`frames_post` hold the DOM (`elements`), visible text,
+  chart-library data (`libs`) and page globals. `logs` holds hook events: `k: "ct"` is canvas-drawn text
+  (`s`, `x`, `y` in CSS px on the canvas), `k: "mut"` is DOM text that appeared (`s`, `ps` = tooltip container
+  text), and `m` is the mouse-position counter. `p` is the phase (`load`, `sweep`, `slow`, `keys`, `controls`).
+- `initial.png`, `final.png`: full-page screenshots. Use the Read tool on them to see the chart.
+- `network/` plus `network.json`: every response body the page loaded.
+- `candidates.json`: what the automatic parser derived (codes, assignment guesses, candidate value sets, sources).
+- `submissions.json`: what was already graded and the feedback (correct/total) for each attempt.
+
+Best result so far: {{BEST}}
+
+## How to work
+
+1. Read `candidates.json` and `submissions.json`, and look at `initial.png`. Decide what went wrong:
+   a wrong or missing assignment ID, missing date codes, values mixed up with another series (only *revenue*
+   counts), rounding, or decoy data.
+2. Open the chart yourself with Python Playwright. It's installed; if the bundled Chromium fails, use
+   `p.chromium.launch(channel="msedge")`. Put your scripts in `{{RUN}}/agent/`. You can inject
+   `{{TOOLS}}/hooks.js` with `context.add_init_script(path=...)`; it logs canvas text and tooltip DOM
+   changes to `window.__nc.log`.
+3. Hover every bar or point and read its tooltip, which is what a person sees. Take screenshots of tooltips and
+   read them if the text isn't in the DOM or the canvas log. Check page scripts and network data too, but
+   prefer tooltip values when sources disagree. Check that you have every date code the chart shows,
+   including ones behind pagers, zoom or scroll.
+4. Submit, read the feedback, fix what is wrong and resubmit. When two sources disagree on a few dates,
+   use the grader's correct-count to tell which is right.
+
+## Rules
+
+- Don't run git yourself. `submit_report.py` commits and pushes.
+- Never print, write or publish the student's email, quizSign or chart link outside `{{RUN}}`.
+- Don't modify anything in `{{TOOLS}}`.
+- Stop making tool calls at least 60 seconds before the deadline.
+- At the end, write `{{RUN}}/agent_notes.md` with what the chart was, how you got the values, and the final
+  result.
+
+
+===== watch.py =====
+"""Watch GA6's night chart question and solve it unattended.
+
+    python watch.py            poll every 30 s; when a chart opens, run solve.py; stop at full marks
+    python watch.py --once     print the current status and chart history, then exit
+    python watch.py --keep     keep watching even after full marks
+
+While it runs, Windows is asked not to sleep (lid-close and power-button sleep still apply), and
+_private/heartbeat.json shows the last poll. Everything is logged to _private/watch.log.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+
+from common import HERE, PRIVATE, AuthError, get_status, load_config, log, parse_deadline, seconds_left, set_log_config, stamp, write_json
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+MAX_RUNS_PER_WINDOW = 3
+
+
+def keep_awake() -> None:
+    if os.name == "nt":
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+
+
+def describe(st: dict) -> str:
+    if st.get("active"):
+        return f"OPEN until {st.get('deadline')}, best score {st.get('score')}"
+    return f"no chart open, best score {st.get('score')}"
+
+
+def history_lines(st: dict) -> list[str]:
+    out = []
+    for h in st.get("history") or []:
+        line = (
+            f"closed chart: {h.get('type')}; {h.get('students')} students submitted, {h.get('perfect')} perfect, "
+            f"mean best accuracy {h.get('accuracy')}%, {h.get('attempts')} reports, {h.get('errors')} wrong values"
+        )
+        if h.get("medianSeconds") is not None:
+            line += f", median {h.get('medianSeconds')}s to first full score"
+        out.append(line)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--interval", type=float, default=30.0)
+    args = ap.parse_args()
+
+    cfg = load_config()
+    set_log_config(cfg)
+    if args.once:
+        st = get_status(cfg)
+        print(describe(st))
+        for line in history_lines(st):
+            print(" ", line)
+        print(json.dumps({k: v for k, v in st.items() if k != "history"}, indent=2))
+        return
+
+    log(f"watcher started (every {args.interval:.0f}s). Keep this window open and the laptop awake and online.")
+    runs = collections.Counter()
+    last = None
+    auth_failures = 0
+    while True:
+        keep_awake()
+        started = time.monotonic()
+        try:
+            st = get_status(cfg)
+            auth_failures = 0
+        except AuthError as exc:
+            auth_failures += 1
+            log(f"SIGN-IN REJECTED ({exc}). Re-export _private/config.json from the exam page.")
+            time.sleep(min(600, 60 * auth_failures))
+            continue
+        except Exception as exc:
+            log(f"status check failed: {exc}")
+            time.sleep(args.interval)
+            continue
+
+        write_json(PRIVATE / "heartbeat.json", {"time": stamp(), "active": st.get("active"), "score": st.get("score"), "deadline": st.get("deadline"), "history": len(st.get("history") or [])})
+        summary = (st.get("active"), st.get("score"), st.get("deadline"), len(st.get("history") or []))
+        if summary != last:
+            log(describe(st))
+            for line in history_lines(st):
+                log("  " + line)
+            last = summary
+
+        score = float(st.get("score") or 0)
+        if score >= 1 and not args.keep:
+            log("best score is 1 (full marks). Stopping. Open GA6 and click Save once to be safe.")
+            break
+
+        if st.get("active") and score < 1:
+            deadline = parse_deadline(st)
+            window = str(st.get("deadline"))
+            left = seconds_left(deadline)
+            if runs[window] < MAX_RUNS_PER_WINDOW and left > 60:
+                runs[window] += 1
+                log(f"chart open: solving (attempt {runs[window]} for this window, {left:.0f}s left)")
+                cmd = [sys.executable, str(HERE / "solve.py")]
+                if deadline:
+                    cmd += ["--deadline", deadline.isoformat()]
+                try:
+                    subprocess.run(cmd, cwd=HERE, timeout=max(120, left + 90))
+                except subprocess.TimeoutExpired:
+                    log("solve.py ran past the deadline and was stopped")
+                continue  # re-check the score straight away
+
+        time.sleep(max(1.0, args.interval - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("watcher stopped by keyboard")
+
+
+===== solve.py =====
+"""Solve one open chart window: capture, derive values, publish, submit; then fall back to an AI agent.
+
+    python solve.py [--deadline ISO] [--url URL] [--dry-run] [--no-agent] [--headed]
+
+watch.py runs this when a chart opens. For testing on a mock chart use --url and --dry-run, which
+stops before publishing or submitting anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+
+from common import HERE, IST, RUNS, chart_url, find_claude, load_config, log, now_ist, redact, seconds_left, set_log_config, write_json
+
+import extract
+import parse
+
+MAX_AUTO_SUBMITS = 6
+
+
+def is_perfect(entry: dict) -> bool:
+    r = entry.get("result") or {}
+    return bool(r.get("total")) and r.get("correct") == r.get("total") or float(r.get("score") or 0) >= 1
+
+
+def best_text(subs: list[dict]) -> str:
+    graded = [s for s in subs if s.get("result")]
+    if not graded:
+        return "nothing graded yet" + (f" (last error: {subs[-1].get('error')})" if subs else "")
+    best = max(graded, key=lambda s: (s["result"].get("correct") or 0))
+    r = best["result"]
+    return f"{r.get('correct')}/{r.get('total')} correct, score {r.get('score')}, assignment {best['assignment']} ({best.get('note')})"
+
+
+def run_agent(cfg: dict, run_dir, deadline: dt.datetime, best: str) -> None:
+    exe = find_claude()
+    left = seconds_left(deadline)
+    if not exe:
+        log("no Claude Code binary found; skipping the agent")
+        return
+    if left < 240:
+        log(f"only {left:.0f}s left; skipping the agent")
+        return
+    (run_dir / "agent").mkdir(exist_ok=True)
+    prompt = (HERE / "agent_prompt.md").read_text(encoding="utf-8")
+    for key, value in {
+        "DEADLINE": deadline.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "SECONDS_LEFT": str(int(left)),
+        "TOOLS": str(HERE),
+        "RUN": str(run_dir),
+        "BEST": best,
+    }.items():
+        prompt = prompt.replace("{{" + key + "}}", value)
+    cmd = [
+        exe, "-p",
+        "--output-format", "json",
+        "--no-session-persistence",
+        "--permission-mode", "acceptEdits",
+        "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep",
+        "--max-budget-usd", os.environ.get("NIGHT_CHART_AGENT_BUDGET", "8"),
+        "--add-dir", str(HERE),
+    ]
+    log(f"starting the Claude Code agent with {left:.0f}s left")
+    try:
+        res = subprocess.run(cmd, input=prompt, cwd=run_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=max(60, left - 30))
+        (run_dir / "agent_output.json").write_text(redact(res.stdout or "", cfg) + "\n" + redact(res.stderr or "", cfg), encoding="utf-8")
+        try:
+            summary = json.loads(res.stdout).get("result", "")[:300]
+        except ValueError:
+            summary = (res.stdout or res.stderr)[-300:]
+        log(f"agent finished (exit {res.returncode}): {summary}")
+    except subprocess.TimeoutExpired:
+        log("agent timed out at the deadline")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--deadline", help="ISO time the window closes (from /night-chart-status)")
+    ap.add_argument("--url", help="chart URL to use instead of your questionData link (testing)")
+    ap.add_argument("--dry-run", action="store_true", help="capture and parse only; publish nothing")
+    ap.add_argument("--no-agent", action="store_true", help="skip the Claude Code fallback")
+    ap.add_argument("--headed", action="store_true", help="show the browser")
+    ap.add_argument("--budget", type=float, help="capture seconds (default: fits the deadline)")
+    args = ap.parse_args()
+
+    cfg = None if (args.dry_run and args.url) else load_config()
+    if cfg:
+        set_log_config(cfg)
+    if args.deadline:
+        deadline = dt.datetime.fromisoformat(args.deadline.replace("Z", "+00:00")).astimezone(IST)
+    else:
+        deadline = now_ist() + dt.timedelta(minutes=20)
+    run_dir = RUNS / now_ist().strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    url = args.url or chart_url(cfg)
+    (run_dir / "chart_url.txt").write_text(url, encoding="utf-8")
+
+    budget = args.budget or max(60.0, min(240.0, seconds_left(deadline) - 150))
+    log(f"run {run_dir.name}: capturing (budget {budget:.0f}s, {seconds_left(deadline):.0f}s to the deadline)")
+    try:
+        cap = extract.capture(url, run_dir, headless=not args.headed, budget=budget)
+        result = parse.build(cap, run_dir)
+    except Exception as exc:
+        log(f"capture/parse failed: {exc!r}")
+        result = {"codes": [], "assignments": [], "candidates": [], "error": repr(exc)}
+    write_json(run_dir / "candidates.json", result)
+    log(
+        f"parsed: pattern {result.get('code_pattern')}, {len(result['codes'])} codes, "
+        f"assignment guesses {result['assignments'][:3]}, candidates {[c['name'][:40] for c in result['candidates']]}"
+    )
+    if args.dry_run:
+        best = result["candidates"][0] if result["candidates"] else None
+        print(json.dumps({"assignment": (result["assignments"] or [None])[0], "values": best["values"] if best else {}}, indent=2))
+        return
+
+    from submit_report import publish_and_grade
+
+    subs: list[dict] = []
+    done = False
+    if not result["assignments"]:
+        log("no assignment ID found; leaving it to the agent")
+    else:
+        for cand in result["candidates"]:
+            for idx, assignment in enumerate(result["assignments"][:3]):
+                if len(subs) >= MAX_AUTO_SUBMITS or seconds_left(deadline) < 45:
+                    break
+                entry = publish_and_grade(cfg, {"assignment": assignment, "values": cand["values"]}, run_dir, f"automatic, {cand['name'][:60]}")
+                subs.append(entry)
+                if is_perfect(entry):
+                    done = True
+                    break
+                r = entry.get("result") or {}
+                wrong_id = ("assign" in (entry.get("error") or "").lower()) or (r and r.get("correct") == 0)
+                if not wrong_id:
+                    break  # the ID is fine; try the next value set
+            if done or len(subs) >= MAX_AUTO_SUBMITS or seconds_left(deadline) < 45:
+                break
+    log(f"automatic result: {best_text(subs)}")
+    if not done and not args.no_agent:
+        run_agent(cfg, run_dir, deadline, best_text(subs))
+    history = run_dir / "submissions.json"
+    all_subs = json.loads(history.read_text(encoding="utf-8")) if history.exists() else subs
+    log(f"run {run_dir.name} finished: {best_text(all_subs)}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+===== extract.py =====
+"""Open the chart in a real browser, hover over every part of it, and save everything that appeared.
+
+    python extract.py URL OUT_DIR [--headed] [--budget 180]
+
+Writes into OUT_DIR:
+    capture.json   frames (DOM, visible text, chart-library data, globals), hook logs, sweep stats
+    network/       every response body the page loaded, with network.json as the index
+    initial.png / final.png   full-page screenshots
+    page.html      the main frame's HTML after loading
+
+The hover sweeps work for SVG, canvas and HTML charts alike:
+  1. horizontal passes across each chart at several heights (index-mode tooltips, bars)
+  2. vertical passes through every x-axis label (point tooltips at any height)
+  3. a hover on the centre of every mark (rect, circle, symbol, data-* element)
+  4. a slow pass for labels that still have no tooltip, then keyboard focus (accessible charts)
+  5. pager / select / "next" controls, re-sweeping after each one
+hooks.js records the tooltip text (DOM or canvas) for every mouse position.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import pathlib
+import re
+import sys
+import time
+import urllib.parse
+
+from playwright.async_api import async_playwright
+
+HERE = pathlib.Path(__file__).resolve().parent
+HOOKS_JS = (HERE / "hooks.js").read_text(encoding="utf-8")
+INTROSPECT_JS = (HERE / "introspect.js").read_text(encoding="utf-8")
+
+sys.path.insert(0, str(HERE))
+import parse  # noqa: E402  (tooltip parsing, shared with solve.py)
+
+# Category labels on an x axis: D01, W3, 2026-12-01, 12/01, Dec 1, 1 Dec, Day 4 ...
+LABEL_RE = (
+    r"^(?:[A-Z]{1,4}[-_ ]?\d{1,4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?"
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? ?\d{1,2}"
+    r"|\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*|Day ?\d{1,3})$"
+)
+
+REGIONS_JS = r"""
+() => {
+  const out = [];
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('canvas, svg, img, object, embed, [role=img], [class*=chart i], [id*=chart i], [class*=plot i], [class*=graph i]')) {
+      const r = el.getBoundingClientRect();
+      if (r.width * r.height < 15000) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      out.push({ tag: el.tagName.toLowerCase(), id: el.id || '', x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height });
+    }
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  // Drop regions nested inside another region of the same kind (inner svgs, wrappers around a canvas).
+  const inside = (a, b) => a !== b && a.x >= b.x - 1 && a.y >= b.y - 1 && a.x + a.w <= b.x + b.w + 1 && a.y + a.h <= b.y + b.h + 1;
+  const drawn = out.filter((r) => r.tag === 'canvas' || r.tag === 'svg' || r.tag === 'img' || r.tag === 'object' || r.tag === 'embed');
+  const keep = drawn.filter((r) => !drawn.some((o) => o.tag === r.tag && inside(r, o)));
+  if (!keep.length) {
+    const boxes = out.filter((r) => !out.some((o) => inside(r, o)));
+    return boxes.slice(0, 6);
+  }
+  return keep.slice(0, 12);
+}
+"""
+
+LABELS_JS = r"""
+(rx) => {
+  const re = new RegExp(rx);
+  const out = [];
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('*')) {
+      let own = '';
+      for (const n of el.childNodes) if (n.nodeType === 3) own += n.nodeValue;
+      own = own.replace(/\s+/g, ' ').trim();
+      if (own && own.length <= 24 && re.test(own)) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) out.push({ s: own, x: r.x + r.width / 2, y: r.y + r.height / 2, src: 'dom' });
+      }
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
+  };
+  walk(document);
+  const st = window.__nc;
+  if (st && st.canvasEls) {
+    const last = new Map();
+    for (const e of st.log) {
+      if (e.k !== 'ct') continue;
+      const s = (e.s || '').trim();
+      if (s.length > 24 || !re.test(s)) continue;
+      last.set(s + '|' + e.cid, e);
+    }
+    for (const e of last.values()) {
+      const c = st.canvasEls.get(e.cid);
+      if (!c || !c.getBoundingClientRect) continue;
+      const r = c.getBoundingClientRect();
+      out.push({ s: e.s.trim(), x: r.x + e.x, y: r.y + e.y, src: 'canvas' });
+    }
+  }
+  return out;
+}
+"""
+
+MARKS_JS = r"""
+(region) => {
+  const out = [];
+  const sel = 'rect, circle, ellipse, path, polygon, polyline, use, image, [data-value], [data-index], [data-date], [data-day], [data-code], [tabindex], [role=graphics-symbol], [role=listitem], [class*=bar i], [class*=point i], [class*=dot i], [class*=mark i], [class*=cell i], [class*=column i]';
+  const area = region.w * region.h;
+  const walk = (root) => {
+    for (const el of root.querySelectorAll(sel)) {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      if (r.width * r.height > 0.25 * area) continue;
+      if (el.tagName.toLowerCase() === 'path' && r.width * r.height > 0.02 * area) continue;
+      const x = r.x + r.width / 2;
+      const y = r.y + r.height / 2;
+      if (x < region.x || x > region.x + region.w || y < region.y || y > region.y + region.h) continue;
+      out.push({ x, y, w: r.width, h: r.height });
+    }
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  const seen = new Set();
+  return out.filter((m) => { const k = Math.round(m.x) + ',' + Math.round(m.y); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 2500);
+}
+"""
+
+TITLES_JS = r"""
+() => {
+  // Native tooltips (SVG <title>, title="...") and tooltip-like attributes, plus a signature of what is shown.
+  const texts = [];
+  const sig = [];
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('title, [title], [data-tooltip], [data-tip], [aria-label]')) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'title' && el.parentElement && el.parentElement.tagName.toLowerCase() === 'head') continue;
+      const t = tag === 'title' ? el.textContent : (el.getAttribute('title') || el.getAttribute('data-tooltip') || el.getAttribute('data-tip') || el.getAttribute('aria-label') || '');
+      if (t && t.length < 300) texts.push(t);
+    }
+    for (const el of root.querySelectorAll('text, td, th, li, span, div')) {
+      if (el.children.length) continue;
+      const t = (el.textContent || '').trim();
+      if (t && t.length < 40) sig.push(t);
+    }
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  return { texts, sig: sig.join('|').slice(0, 200000) + '#' + texts.join('|').slice(0, 200000) };
+}
+"""
+
+CONTROLS_JS = r"""
+() => {
+  const NEXT = /\b(?:next|more|load|show|see all|older|newer|later|earlier|previous|prev|forward|back|page|week|part|day|range)\b|^\s*\d{1,2}\s*$|[›»→>▶⟩❯‹«←<◀]/i;
+  const AVOID = /(submit|logout|log out|sign|delete|remove|reset|download|export|copy|share|print|close|cancel)/i;
+  const out = [];
+  let idx = 0;
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('button, [role=button], a[href^="#"], a:not([href]), [role=tab], select, input[type=range], input[type=radio], input[type=checkbox]')) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const label = ((el.innerText || el.value || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.title || '')).replace(/\s+/g, ' ').trim();
+      if (AVOID.test(label)) continue;
+      const tag = el.tagName.toLowerCase();
+      const kind = tag === 'select' ? 'select' : (el.type === 'range' ? 'range' : (el.type === 'radio' || el.type === 'checkbox' || el.getAttribute('role') === 'tab') ? 'toggle' : 'button');
+      if (kind === 'button' && !NEXT.test(label)) continue;
+      el.setAttribute('data-nc-control', String(idx));
+      out.push({ idx: idx++, kind, label: label.slice(0, 60), options: tag === 'select' ? [...el.options].map((o) => o.value) : null, min: el.min, max: el.max, step: el.step });
+    }
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  return out.slice(0, 40);
+}
+"""
+
+
+def column_positions(labels: list[dict], codes: list[str]) -> list[float]:
+    """x positions for the given codes: their own axis label, or interpolated from numbered labels
+    (axes often skip labels, e.g. only D01, D04, D07 are drawn)."""
+    by_code = {lab["s"]: lab["x"] for lab in labels}
+    numbered = [(int(m.group(2)), lab["x"]) for lab in labels if (m := re.fullmatch(r"([A-Za-z_-]*?)(\d+)", lab["s"]))]
+    fit = None
+    if len(numbered) >= 2:
+        n = len(numbered)
+        mx = sum(a for a, _ in numbered) / n
+        my = sum(b for _, b in numbered) / n
+        var = sum((a - mx) ** 2 for a, _ in numbered)
+        if var:
+            slope = sum((a - mx) * (b - my) for a, b in numbered) / var
+            fit = (my - slope * mx, slope)
+    out = []
+    for code in codes:
+        if code in by_code:
+            out.append(by_code[code])
+        elif fit and (m := re.fullmatch(r"([A-Za-z_-]*?)(\d+)", code)):
+            out.append(fit[0] + fit[1] * int(m.group(2)))
+    return out
+
+
+def safe_name(url: str) -> str:
+    path = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1] or "index"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", path)[:60]
+
+
+async def launch(p, headless: bool):
+    errors = []
+    for kw in ({}, {"channel": "msedge"}, {"channel": "chrome"}):
+        try:
+            return await p.chromium.launch(headless=headless, **kw)
+        except Exception as exc:  # browser missing: try the next one
+            errors.append(f"{kw.get('channel', 'bundled')}: {str(exc).splitlines()[0]}")
+    raise RuntimeError("No browser could start: " + " | ".join(errors))
+
+
+class Capture:
+    def __init__(self, url: str, out: pathlib.Path, headless: bool, budget: float):
+        self.url = url
+        self.out = out
+        self.headless = headless
+        self.budget = budget
+        self.t0 = time.monotonic()
+        self.responses: list[dict] = []
+        self.pending: list[asyncio.Task] = []
+        self.ws: list[dict] = []
+        self.console: list[dict] = []
+        self.events: list[str] = []
+        self.snapshots: list[dict] = []
+        self.moves = 0
+
+    def left(self) -> float:
+        return self.budget - (time.monotonic() - self.t0)
+
+    def note(self, msg: str) -> None:
+        self.events.append(f"{time.monotonic() - self.t0:6.1f}s {msg}")
+        print(f"  [capture {time.monotonic() - self.t0:5.1f}s] {msg}", flush=True)
+
+    # ---------- network ----------
+    async def _save_response(self, resp) -> None:
+        rec = {"url": resp.url, "status": resp.status, "method": resp.request.method, "resource": resp.request.resource_type}
+        try:
+            rec["type"] = resp.headers.get("content-type", "")
+            if rec["resource"] in ("image", "font", "media") and "svg" not in rec["type"]:
+                rec["skipped"] = True
+            elif 300 <= resp.status < 400:
+                rec["redirect"] = resp.headers.get("location", "")
+            else:
+                body = await resp.body()
+                rec["size"] = len(body)
+                if len(body) <= 10_000_000:
+                    name = f"{len(self.responses):03d}_{safe_name(resp.url)}"
+                    (self.out / "network" / name).write_bytes(body)
+                    rec["file"] = name
+        except Exception as exc:
+            rec["error"] = str(exc)[:200]
+        self.responses.append(rec)
+
+    def on_response(self, resp) -> None:
+        self.pending.append(asyncio.ensure_future(self._save_response(resp)))
+
+    def on_websocket(self, ws) -> None:
+        def frame(direction):
+            def handler(payload):
+                data = payload if isinstance(payload, str) else payload.decode("utf-8", "replace")
+                self.ws.append({"url": ws.url, "dir": direction, "data": data[:500_000]})
+            return handler
+
+        ws.on("framereceived", frame("in"))
+        ws.on("framesent", frame("out"))
+
+    # ---------- page helpers ----------
+    async def each_frame(self, script: str, arg=None, default=None):
+        results = []
+        for frame in self.page.frames:
+            try:
+                res = await frame.evaluate(script, arg) if arg is not None else await frame.evaluate(script)
+            except Exception as exc:
+                res = default if default is not None else {"error": str(exc)[:300]}
+            results.append((frame, res))
+        return results
+
+    async def frame_offset(self, frame) -> tuple[float, float]:
+        if frame == self.page.main_frame:
+            return 0.0, 0.0
+        try:
+            el = await frame.frame_element()
+            box = await el.bounding_box()
+            if box:
+                return box["x"], box["y"]
+        except Exception:
+            pass
+        return 0.0, 0.0
+
+    async def set_phase(self, phase: str) -> None:
+        await self.each_frame("(p) => { if (window.__nc) window.__nc.phase = p; }", phase, default=None)
+
+    async def logs(self) -> list[dict]:
+        out = []
+        for frame, res in await self.each_frame("() => (window.__nc ? window.__nc.log : [])", default=[]):
+            if isinstance(res, list):
+                for e in res:
+                    e["frame"] = frame.url[:200]
+                out.extend(res)
+        return out
+
+    async def move(self, x: float, y: float, steps: int = 1) -> None:
+        await self.page.mouse.move(x, y, steps=max(1, steps))
+        self.moves += max(1, steps)
+
+    def viewport(self) -> dict:
+        return self.page.viewport_size or {"width": 1600, "height": 1200}
+
+    # ---------- regions ----------
+    async def regions(self) -> list[dict]:
+        found = []
+        for frame, res in await self.each_frame(REGIONS_JS, default=[]):
+            if not isinstance(res, list):
+                continue
+            for r in res:
+                r["frame"] = frame
+                found.append(r)
+        if not found:  # no canvas/svg/chart container: sweep the visible page
+            vp = self.viewport()
+            found.append({"tag": "page", "id": "", "x": 0, "y": 0, "w": vp["width"], "h": vp["height"], "frame": self.page.main_frame})
+        return found
+
+    async def bring_into_view(self, region: dict) -> dict:
+        """Scroll so the region is visible; return its box in viewport coordinates."""
+        frame = region["frame"]
+        vp = self.viewport()
+        try:
+            await frame.evaluate("([x, y, w, h]) => window.scrollTo({left: Math.max(0, x - 20), top: Math.max(0, y - Math.max(20, (innerHeight - h) / 2)), behavior: 'instant'})", [region["x"], region["y"], region["w"], region["h"]])
+            await self.page.wait_for_timeout(250)
+            sx, sy = await frame.evaluate("() => [scrollX, scrollY]")
+        except Exception:
+            sx, sy = 0, 0
+        ox, oy = await self.frame_offset(frame)
+        x = region["x"] - sx + ox
+        y = region["y"] - sy + oy
+        box = {"x": max(0, x), "y": max(0, y)}
+        box["w"] = max(1, min(region["w"] - (box["x"] - x), vp["width"] - box["x"]))
+        box["h"] = max(1, min(region["h"] - (box["y"] - y), vp["height"] - box["y"]))
+        return box
+
+    async def label_positions(self) -> list[dict]:
+        out = []
+        for frame, res in await self.each_frame(LABELS_JS, LABEL_RE, default=[]):
+            if not isinstance(res, list):
+                continue
+            ox, oy = await self.frame_offset(frame)
+            for lab in res:
+                lab["x"] += ox
+                lab["y"] += oy
+                out.append(lab)
+        return out
+
+    async def marks(self, box: dict) -> list[dict]:
+        out = []
+        for frame, res in await self.each_frame(MARKS_JS, box, default=[]):
+            if isinstance(res, list):
+                ox, oy = await self.frame_offset(frame)
+                out.extend({**m, "x": m["x"] + ox, "y": m["y"] + oy} for m in res)
+        return out
+
+    # ---------- sweeps ----------
+    # Chrome delivers about 60 trusted mouse events a second, so each phase is planned to be cheap
+    # and the sweep stops as soon as every date code in the range has a value.
+    async def complete(self) -> bool:
+        found, axis = await self.found_codes()
+        expected = parse.expected_codes(found | axis)
+        return bool(found) and expected is not None and expected <= found
+
+    async def sweep_region(self, box: dict, labels: list[dict], *, quick: bool = False) -> None:
+        x0, y0, w, h = box["x"], box["y"], box["w"], box["h"]
+        inside = [lab for lab in labels if x0 - 2 <= lab["x"] <= x0 + w + 2 and y0 - 2 <= lab["y"] <= y0 + h + 30]
+        xs = sorted({round(lab["x"]) for lab in inside})
+        # Bars start at the x axis, so a row just above the axis labels crosses every bar.
+        axis_rows = []
+        if inside:
+            label_y = sorted(lab["y"] for lab in inside)[len(inside) // 2]
+            for dy in (14, 24):
+                if y0 < label_y - dy < y0 + h:
+                    axis_rows.append((label_y - dy - y0) / h)
+
+        async def rows(fracs):
+            for frac in fracs:
+                if self.left() < 20:
+                    return
+                y = y0 + h * frac
+                await self.move(x0 + 1, y)
+                await self.move(x0 + w - 1, y, steps=max(10, int(w / 4)))
+
+        async def verticals(columns, step=4):
+            for x in columns:
+                if self.left() < 20:
+                    return
+                await self.move(x, y0 + 1)
+                await self.move(x, y0 + h - 1, steps=max(10, int(h / step)))
+
+        async def marks():
+            for m in await self.marks(box):
+                if self.left() < 25:
+                    return
+                await self.move(m["x"], m["y"])
+
+        phases = [lambda: rows([*axis_rows, 0.5]), lambda: rows([0.92, 0.75]), lambda: verticals(xs), marks, lambda: rows([0.3, 0.97, 0.15, 0.6, 0.85, 0.4, 0.05])]
+        if not xs:
+            phases.append(lambda: verticals(range(int(x0 + 3), int(x0 + w - 2), 8)))
+        if quick:
+            phases = phases[:3]
+        for phase in phases:
+            if self.left() < 20:
+                break
+            await phase()
+            await self.page.wait_for_timeout(120)
+            if await self.complete():
+                self.note("every date code in range has a value")
+                break
+        await self.move(1, 1)
+        await self.page.wait_for_timeout(150)
+
+    async def slow_pass(self, box: dict, xs: list[float]) -> None:
+        """For labels still without a value: dwell at each point so delayed tooltips can appear."""
+        y0, h = box["y"], box["h"]
+        for x in xs:
+            for i in range(1, 30):
+                if self.left() < 25:
+                    return
+                await self.move(x, y0 + h * i / 30)
+                await self.page.wait_for_timeout(110)
+        await self.move(1, 1)
+
+    async def keyboard_pass(self, presses: int = 120) -> None:
+        try:
+            await self.page.mouse.click(2, 2)
+        except Exception:
+            pass
+        for _ in range(presses):
+            if self.left() < 25:
+                return
+            await self.page.keyboard.press("Tab")
+            await self.page.wait_for_timeout(60)
+        for key in ["ArrowRight"] * 80:
+            if self.left() < 25:
+                return
+            await self.page.keyboard.press(key)
+            await self.page.wait_for_timeout(50)
+
+    async def titles(self) -> tuple[list[str], str]:
+        texts, sigs = [], []
+        for _frame, res in await self.each_frame(TITLES_JS, default={}):
+            if isinstance(res, dict):
+                texts.extend(res.get("texts") or [])
+                sigs.append(res.get("sig") or "")
+        return texts, "\n".join(sigs)
+
+    async def found_codes(self) -> tuple[set[str], set[str]]:
+        """(codes that have a value so far from tooltips or native titles, label codes seen on axes)."""
+        logs = await self.logs()
+        blobs = [t for _, t in parse.tooltip_blobs(logs)]
+        texts, _sig = await self.titles()
+        _name, code_re = parse.choose_code_re(blobs + texts)
+        found = set(parse.tooltip_pairs(logs, code_re))
+        for t in texts:
+            found |= {code for code, _v, approx in parse.pairs_in_text(t, code_re) if not approx}
+        labels = {lab["s"] for lab in await self.label_positions()}
+        return found, labels
+
+    async def snapshot(self, why: str) -> None:
+        """Keep the DOM/library state after a control change (pagers replace the previous page's marks)."""
+        for frame, data in await self.each_frame(INTROSPECT_JS):
+            self.snapshots.append({"url": frame.url[:300], "why": why, "data": data})
+
+    async def explore_controls(self, sweep) -> None:
+        """Click pager/next buttons, step through selects/ranges/tabs, sweeping after each change."""
+        controls = []
+        for frame, res in await self.each_frame(CONTROLS_JS, default=[]):
+            if isinstance(res, list):
+                controls.extend((frame, c) for c in res)
+        if not controls:
+            return
+        self.note(f"controls: {[c['label'] or c['kind'] for _, c in controls]}")
+
+        async def changed(before_sig: str, why: str) -> bool:
+            _texts, sig = await self.titles()
+            if sig == before_sig:
+                return False
+            await sweep(quick=True)
+            await self.snapshot(why)
+            return True
+
+        for frame, c in controls:
+            if self.left() < 40:
+                return
+            loc = frame.locator(f"[data-nc-control='{c['idx']}']")
+            try:
+                if c["kind"] == "select":
+                    for value in (c["options"] or [])[:24]:
+                        if self.left() < 40:
+                            return
+                        _t, sig = await self.titles()
+                        await loc.select_option(value, timeout=3000)
+                        await self.page.wait_for_timeout(700)
+                        await changed(sig, f"select {c['label']}={value}")
+                elif c["kind"] == "range":
+                    lo, hi = float(c.get("min") or 0), float(c.get("max") or 100)
+                    for k in range(6):
+                        if self.left() < 40:
+                            return
+                        _t, sig = await self.titles()
+                        await loc.fill(str(lo + (hi - lo) * k / 5), timeout=3000)
+                        await self.page.wait_for_timeout(600)
+                        await changed(sig, f"range {c['label']}={k}/5")
+                else:
+                    repeats = 20 if re.search(r"next|more|›|»|→|>|▶|⟩|❯|forward|later|newer|older|earlier|prev|back", c["label"], re.I) else 1
+                    for _ in range(repeats):
+                        if self.left() < 40:
+                            return
+                        if not await loc.is_visible() or not await loc.is_enabled():
+                            break
+                        _t, sig = await self.titles()
+                        await loc.click(timeout=3000)
+                        await self.page.wait_for_timeout(700)
+                        if not await changed(sig, f"click {c['label']}"):
+                            break
+            except Exception as exc:
+                self.note(f"control {c['label']!r} failed: {str(exc).splitlines()[0][:120]}")
+
+    # ---------- main ----------
+    async def run(self) -> dict:
+        (self.out / "network").mkdir(parents=True, exist_ok=True)
+        async with async_playwright() as p:
+            browser = await launch(p, self.headless)
+            ctx = await browser.new_context(viewport={"width": 1600, "height": 1200}, device_scale_factor=1, locale="en-US", timezone_id="Asia/Kolkata")
+            await ctx.add_init_script(script=HOOKS_JS)
+            page = await ctx.new_page()
+            self.page = page
+            page.on("response", self.on_response)
+            page.on("websocket", self.on_websocket)
+            page.on("console", lambda m: self.console.append({"type": m.type, "text": m.text[:2000]}))
+            page.on("pageerror", lambda e: self.console.append({"type": "pageerror", "text": str(e)[:2000]}))
+
+            resp = await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
+            self.note(f"loaded HTTP {resp.status if resp else '?'} {page.url[:60]}")
+            ctype = (resp.headers.get("content-type", "") if resp else "")
+            if resp and "json" in ctype:
+                try:
+                    data = await resp.json()
+                except Exception:
+                    data = {}
+                link = next((data.get(k) for k in ("launch_url", "url", "chart_url", "href", "link") if isinstance(data.get(k), str)), None)
+                if link:
+                    self.note("JSON response with a link: following it")
+                    resp = await page.goto(urllib.parse.urljoin(page.url, link), wait_until="domcontentloaded", timeout=60000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            # Wait for something chart-like to render.
+            for _ in range(20):
+                regs = await page.evaluate("() => [...document.querySelectorAll('canvas, svg')].filter(e => { const r = e.getBoundingClientRect(); return r.width * r.height > 15000; }).length")
+                if regs:
+                    break
+                await page.wait_for_timeout(500)
+            await page.wait_for_timeout(1500)
+            # Lazy content: scroll down and back.
+            try:
+                height = await page.evaluate("() => document.documentElement.scrollHeight")
+                for y in range(0, int(height) + 1, 600):
+                    await page.evaluate(f"() => window.scrollTo(0, {y})")
+                    await page.wait_for_timeout(120)
+                await page.evaluate("() => window.scrollTo(0, 0)")
+                await page.wait_for_timeout(400)
+            except Exception:
+                pass
+            await page.screenshot(path=str(self.out / "initial.png"), full_page=True)
+            (self.out / "page.html").write_text(await page.content(), encoding="utf-8")
+            pre = [{"url": f.url[:300], "data": d} for f, d in await self.each_frame(INTROSPECT_JS)]
+            self.note(f"introspected {len(pre)} frame(s)")
+
+            regions = await self.regions()
+            self.note(f"regions: {[(r['tag'], round(r['w']), round(r['h'])) for r in regions]}")
+
+            await self.set_phase("sweep")
+            boxes = []
+            for region in regions:
+                if self.left() < 30:
+                    break
+                box = await self.bring_into_view(region)
+                labels = await self.label_positions()
+                boxes.append({"region": {k: v for k, v in region.items() if k != "frame"}, "box": box, "labels": len(labels)})
+                await self.sweep_region(box, labels)
+            got, axis = await self.found_codes()
+            expected = parse.expected_codes(got | axis)
+            done = bool(got) and expected is not None and expected <= got
+            self.note(f"after sweeps: {len(got)} codes with values, {len(axis)} axis labels, complete={done}")
+
+            # Slow pass for axis labels (or gaps in a numbered series) that never produced a value.
+            missing = sorted((axis | (expected or set())) - got)
+            if missing and not done and self.left() > 60:
+                await self.set_phase("slow")
+                for region in regions:
+                    box = await self.bring_into_view(region)
+                    positions = column_positions(await self.label_positions(), missing)
+                    xs = sorted({round(x) for x in positions if box["x"] - 2 <= x <= box["x"] + box["w"] + 2})
+                    if xs:
+                        await self.slow_pass(box, xs)
+                got, axis = await self.found_codes()
+                expected = parse.expected_codes(got | axis)
+                done = bool(got) and expected is not None and expected <= got
+                self.note(f"after slow pass: {len(got)} codes with values, complete={done}")
+
+            if not done and len(got) < max(3, len(axis)) and self.left() > 60:
+                await self.set_phase("keys")
+                await self.keyboard_pass()
+                got, axis = await self.found_codes()
+                self.note(f"after keyboard pass: {len(got)} codes with values")
+
+            if self.left() > 60:
+                await self.set_phase("controls")
+
+                async def quick_sweep(quick=True):
+                    for region in await self.regions():
+                        if self.left() < 40:
+                            return
+                        box = await self.bring_into_view(region)
+                        await self.sweep_region(box, await self.label_positions(), quick=quick)
+
+                await self.explore_controls(quick_sweep)
+                got, axis = await self.found_codes()
+                self.note(f"after controls: {len(got)} codes with values")
+
+            await page.wait_for_timeout(300)
+            await page.screenshot(path=str(self.out / "final.png"), full_page=True)
+            post = [{"url": f.url[:300], "data": d} for f, d in await self.each_frame(INTROSPECT_JS)]
+            logs = await self.logs()
+            if self.pending:
+                await asyncio.gather(*self.pending, return_exceptions=True)
+            final_url = page.url
+            await browser.close()
+
+        capture = {
+            "final_url": final_url,
+            "frames_pre": pre,
+            "frames_post": post,
+            "frames_extra": self.snapshots,
+            "logs": logs,
+            "network": self.responses,
+            "websocket": self.ws,
+            "console": self.console,
+            "sweeps": boxes,
+            "moves": self.moves,
+            "events": self.events,
+            "seconds": round(time.monotonic() - self.t0, 1),
+        }
+        (self.out / "network.json").write_text(json.dumps(self.responses, indent=1), encoding="utf-8")
+        (self.out / "capture.json").write_text(json.dumps(capture, ensure_ascii=False), encoding="utf-8")
+        self.note(f"saved capture: {len(logs)} log entries, {len(self.responses)} responses, {self.moves} mouse events")
+        return capture
+
+
+def capture(url: str, out: pathlib.Path, *, headless: bool = True, budget: float = 180.0) -> dict:
+    return asyncio.run(Capture(url, pathlib.Path(out), headless, budget).run())
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("url")
+    ap.add_argument("out")
+    ap.add_argument("--headed", action="store_true", help="show the browser window")
+    ap.add_argument("--budget", type=float, default=180.0, help="seconds to spend (default 180)")
+    args = ap.parse_args()
+    capture(args.url, pathlib.Path(args.out), headless=not args.headed, budget=args.budget)
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== hooks.js =====
+// Injected into every frame before the page's own scripts (Playwright add_init_script).
+// It records what a person would see in tooltips without changing what the page does:
+//   ct   text drawn on a <canvas> (fillText / strokeText), in CSS px relative to the canvas
+//   mut  DOM text that appeared or changed (tooltips, labels), with the element's box
+//   json/atob/decode/decrypt/resp/worker  data the page decoded at runtime
+// Every entry carries m = the pointer/keyboard event count when it was logged, so the
+// text that appears after one mouse position can be grouped together.
+(() => {
+  if (window.__nc) return;
+  const MAX_ENTRIES = 200000;
+  const MAX_TEXT = 400000;
+  const log = [];
+  const state = { log, frame: 0, m: 0, mx: -1, my: -1, phase: "load", shadows: [], canvasEls: new Map(), dropped: 0 };
+  try {
+    Object.defineProperty(window, "__nc", { value: state, enumerable: false });
+  } catch (e) {
+    return;
+  }
+  let seq = 0;
+  const now = () => Math.round(performance.now() * 10) / 10;
+  const cut = (s) => (typeof s === "string" && s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) : s);
+  const push = (k, data) => {
+    if (log.length >= MAX_ENTRIES) {
+      state.dropped++;
+      return;
+    }
+    log.push(Object.assign({ i: seq++, t: now(), k, m: state.m, f: state.frame, p: state.phase }, data));
+  };
+
+  // Replace a method with a Proxy so toString() still looks native.
+  const owner = (obj, name) => {
+    let o = obj;
+    while (o && !Object.prototype.hasOwnProperty.call(o, name)) o = Object.getPrototypeOf(o);
+    return o;
+  };
+  const wrap = (obj, name, handler) => {
+    try {
+      const o = owner(obj, name);
+      if (!o) return;
+      const d = Object.getOwnPropertyDescriptor(o, name);
+      if (!d || typeof d.value !== "function") return;
+      const orig = d.value;
+      d.value = new Proxy(orig, { apply: (target, self, args) => handler(target, self, args) });
+      Object.defineProperty(o, name, d);
+    } catch (e) {}
+  };
+
+  // Count input events (capture phase on window runs before the page's listeners).
+  const bump = (e) => {
+    state.m++;
+    if (e && typeof e.clientX === "number") {
+      state.mx = e.clientX;
+      state.my = e.clientY;
+    }
+  };
+  for (const type of ["pointermove", "pointerdown", "keydown", "focusin", "wheel", "touchstart"]) {
+    try {
+      window.addEventListener(type, bump, { capture: true, passive: true });
+    } catch (e) {}
+  }
+
+  wrap(window, "requestAnimationFrame", (target, self, args) => {
+    const cb = args[0];
+    if (typeof cb !== "function") return Reflect.apply(target, self, args);
+    return Reflect.apply(target, self, [
+      function (ts) {
+        state.frame++;
+        return cb.call(this, ts);
+      },
+    ]);
+  });
+
+  // ---- canvas text ----
+  const canvasIds = new WeakMap();
+  let nextCanvas = 0;
+  const canvasId = (c) => {
+    if (!c) return "";
+    if (!canvasIds.has(c)) {
+      const id = `${c.id || "canvas"}#${nextCanvas++}`;
+      canvasIds.set(c, id);
+      state.canvasEls.set(id, c);
+    }
+    return canvasIds.get(c);
+  };
+  const hookCanvas = (proto) => {
+    if (!proto) return;
+    for (const fn of ["fillText", "strokeText"]) {
+      wrap(proto, fn, (target, ctx, args) => {
+        try {
+          const text = String(args[0]);
+          const x = +args[1] || 0;
+          const y = +args[2] || 0;
+          let tx = x;
+          let ty = y;
+          if (ctx.getTransform) {
+            const t = ctx.getTransform();
+            tx = t.a * x + t.c * y + t.e;
+            ty = t.b * x + t.d * y + t.f;
+          }
+          const c = ctx.canvas;
+          let cx = tx;
+          let cy = ty;
+          if (c && c.getBoundingClientRect && c.width && c.height) {
+            const r = c.getBoundingClientRect();
+            if (r.width && r.height) {
+              cx = (tx * r.width) / c.width;
+              cy = (ty * r.height) / c.height;
+            }
+          }
+          push("ct", {
+            s: text,
+            x: Math.round(cx * 10) / 10,
+            y: Math.round(cy * 10) / 10,
+            cid: canvasId(c),
+            font: String(ctx.font || ""),
+            align: String(ctx.textAlign || ""),
+            fill: typeof ctx.fillStyle === "string" ? ctx.fillStyle : "pattern",
+          });
+        } catch (e) {}
+        return Reflect.apply(target, ctx, args);
+      });
+    }
+  };
+  hookCanvas(window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype);
+  hookCanvas(window.OffscreenCanvasRenderingContext2D && OffscreenCanvasRenderingContext2D.prototype);
+
+  // ---- DOM text changes (tooltips) ----
+  const lastText = new WeakMap();
+  const textOf = (el) => {
+    if (!el) return "";
+    try {
+      const s = typeof el.innerText === "string" ? el.innerText : el.textContent;
+      return (s || "").trim();
+    } catch (e) {
+      return (el.textContent || "").trim();
+    }
+  };
+  const boxOf = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const vis = r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" && +cs.opacity > 0.05;
+      return { tag: el.tagName, cls: String(typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "").slice(0, 120), vis, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
+    } catch (e) {
+      return { tag: el && el.tagName };
+    }
+  };
+  // The tooltip's root: the highest of the next 3 ancestors whose text is still short.
+  const containerText = (el) => {
+    let best = "";
+    let node = el;
+    for (let i = 0; i < 4 && node && node.nodeType === 1; i++) {
+      if (/^(BODY|HTML)$/.test(node.tagName)) break;
+      const s = textOf(node);
+      if (s.length > 400) break;
+      if (s) best = s;
+      node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+    }
+    return best;
+  };
+  const observer = new MutationObserver((records) => {
+    for (const rec of records) {
+      const el = rec.target && (rec.target.nodeType === 1 ? rec.target : rec.target.parentElement);
+      if (!el || /^(HTML|BODY|HEAD)$/.test(el.tagName)) continue; // page-level changes are not tooltips
+      const s = textOf(el);
+      if (!s || s.length > 1500) continue;
+      if (rec.type === "attributes" && lastText.get(el) === s && rec.attributeName !== "aria-label" && rec.attributeName !== "title") continue;
+      lastText.set(el, s);
+      push("mut", Object.assign({ type: rec.type, attr: rec.attributeName || "", s, ps: containerText(el) }, boxOf(el)));
+    }
+  });
+  const observe = (root) => {
+    try {
+      observer.observe(root, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["style", "class", "hidden", "open", "aria-hidden", "aria-label", "title", "data-value", "data-tooltip", "data-tip", "opacity", "visibility", "display"],
+      });
+    } catch (e) {}
+  };
+  observe(document);
+
+  wrap(Element.prototype, "attachShadow", (target, el, args) => {
+    const init = Object.assign({}, args[0] || {}, { mode: "open" });
+    const root = Reflect.apply(target, el, [init]);
+    state.shadows.push(root);
+    observe(root);
+    return root;
+  });
+
+  // ---- data the page decodes at runtime ----
+  wrap(JSON, "parse", (target, self, args) => {
+    const out = Reflect.apply(target, self, args);
+    try {
+      if (typeof args[0] === "string" && args[0].length > 15) push("json", { s: cut(args[0]) });
+    } catch (e) {}
+    return out;
+  });
+  wrap(window, "atob", (target, self, args) => {
+    const out = Reflect.apply(target, self, args);
+    try {
+      if (typeof out === "string" && out.length > 15) push("atob", { s: cut(out) });
+    } catch (e) {}
+    return out;
+  });
+  if (window.TextDecoder) {
+    wrap(TextDecoder.prototype, "decode", (target, self, args) => {
+      const out = Reflect.apply(target, self, args);
+      try {
+        if (typeof out === "string" && out.length > 15) push("decode", { s: cut(out) });
+      } catch (e) {}
+      return out;
+    });
+  }
+  if (window.SubtleCrypto) {
+    wrap(SubtleCrypto.prototype, "decrypt", (target, self, args) => {
+      const p = Reflect.apply(target, self, args);
+      try {
+        return p.then((buf) => {
+          try {
+            push("decrypt", { s: cut(new TextDecoder().decode(buf)) });
+          } catch (e) {}
+          return buf;
+        });
+      } catch (e) {
+        return p;
+      }
+    });
+  }
+  if (window.Response) {
+    wrap(Response.prototype, "text", (target, self, args) =>
+      Reflect.apply(target, self, args).then((s) => {
+        try {
+          push("resp", { u: self.url, s: cut(s) });
+        } catch (e) {}
+        return s;
+      }),
+    );
+    wrap(Response.prototype, "json", (target, self, args) =>
+      Reflect.apply(target, self, args).then((j) => {
+        try {
+          push("resp", { u: self.url, s: cut(JSON.stringify(j)) });
+        } catch (e) {}
+        return j;
+      }),
+    );
+  }
+  if (window.Worker) {
+    const OrigWorker = window.Worker;
+    try {
+      window.Worker = new Proxy(OrigWorker, {
+        construct(target, args, newTarget) {
+          const w = Reflect.construct(target, args, newTarget);
+          try {
+            w.addEventListener("message", (e) => {
+              try {
+                push("worker", { s: cut(typeof e.data === "string" ? e.data : JSON.stringify(e.data)) });
+              } catch (x) {}
+            });
+          } catch (x) {}
+          return w;
+        },
+      });
+    } catch (e) {}
+  }
+})();
+
+
+===== introspect.js =====
+// Evaluated in each frame after the chart loads. Returns plain JSON:
+//   text     visible text of the page (shadow roots included)
+//   elements DOM elements with text, attributes, pseudo-element content and boxes
+//   libs     data held by common chart libraries (Chart.js, ECharts, Plotly, Highcharts, ApexCharts, D3, React)
+//   globals  non-standard window globals (page data left in global variables)
+() => {
+  const LIMIT_ELEMENTS = 25000;
+  // JSON-safe copy with depth/size limits and cycle protection.
+  const clone = (value, depth = 0, stack = new Set()) => {
+    if (value === null) return null;
+    const type = typeof value;
+    if (type === "number") return Number.isFinite(value) ? value : String(value);
+    if (type === "string") return value.length > 20000 ? value.slice(0, 20000) : value;
+    if (type === "boolean") return value;
+    if (type === "bigint") return String(value);
+    if (type !== "object") return undefined;
+    if (depth > 7 || stack.has(value)) return undefined;
+    if (typeof Node !== "undefined" && value instanceof Node) return undefined;
+    if (value === window) return undefined;
+    if (value instanceof Date) return value.toISOString();
+    stack.add(value);
+    try {
+      if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+        const out = [];
+        const n = Math.min(value.length, 5000);
+        for (let i = 0; i < n; i++) {
+          const c = clone(value[i], depth + 1, stack);
+          out.push(c === undefined ? null : c);
+        }
+        return out;
+      }
+      if (value instanceof Map) return clone(Object.fromEntries(value), depth + 1, stack);
+      if (value instanceof Set) return clone([...value], depth + 1, stack);
+      const out = {};
+      let n = 0;
+      for (const key of Object.keys(value)) {
+        if (n++ > 400) break;
+        let c;
+        try {
+          c = clone(value[key], depth + 1, stack);
+        } catch (e) {
+          c = undefined;
+        }
+        if (c !== undefined) out[key] = c;
+      }
+      return out;
+    } finally {
+      stack.delete(value);
+    }
+  };
+
+  // Every element, including those inside (forced-open) shadow roots.
+  const all = [];
+  const walk = (root, depth) => {
+    for (const el of root.querySelectorAll("*")) {
+      all.push([el, depth]);
+      if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+    }
+  };
+  walk(document, 0);
+
+  const keepTags = new Set(["canvas", "svg", "rect", "circle", "path", "text", "tspan", "img", "iframe", "table", "td", "th", "title", "desc", "area", "line", "polyline", "polygon", "ellipse", "use", "g", "foreignobject"]);
+  const elements = [];
+  const boxes = [];
+  for (const [el, depth] of all) {
+    if (elements.length >= LIMIT_ELEMENTS) break;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "link" || tag === "meta") {
+      if (tag === "script" && !el.src && el.textContent.length) elements.push({ tag, own: el.textContent.slice(0, 200000), attrs: { type: el.type || "" }, depth });
+      continue;
+    }
+    let own = "";
+    for (const n of el.childNodes) if (n.nodeType === 3) own += n.nodeValue;
+    own = own.replace(/\s+/g, " ").trim();
+    const attrs = {};
+    for (const a of el.attributes) {
+      if (a.name === "style" || a.name === "class" || a.name === "id" || a.name === "d" || a.name === "points") continue;
+      if (a.value && a.value.length < 4000) attrs[a.name] = a.value;
+    }
+    let r = { x: 0, y: 0, width: 0, height: 0 };
+    let vis = false;
+    let before = "";
+    let after = "";
+    try {
+      r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      vis = r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" && +cs.opacity > 0.05;
+      const b = getComputedStyle(el, "::before").content;
+      const a = getComputedStyle(el, "::after").content;
+      if (b && b !== "none" && b !== "normal") before = b;
+      if (a && a !== "none" && a !== "normal") after = a;
+    } catch (e) {}
+    const rec = {
+      tag,
+      id: el.id || "",
+      cls: String(typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "").slice(0, 160),
+      own,
+      attrs,
+      x: Math.round((r.x + scrollX) * 10) / 10,
+      y: Math.round((r.y + scrollY) * 10) / 10,
+      w: Math.round(r.width * 10) / 10,
+      h: Math.round(r.height * 10) / 10,
+      vis,
+      depth,
+    };
+    if (before) rec.before = before;
+    if (after) rec.after = after;
+    // D3 binds data to elements; React keeps props on them.
+    try {
+      if (el.__data__ !== undefined) rec.data = clone(el.__data__, 3);
+    } catch (e) {}
+    try {
+      for (const key of Object.keys(el)) {
+        if (key.startsWith("__reactProps")) {
+          const p = el[key] || {};
+          const picked = {};
+          for (const k of ["payload", "data", "value", "datum", "label", "name", "x", "y", "dataKey", "index", "title"]) if (p[k] !== undefined) picked[k] = clone(p[k], 3);
+          if (Object.keys(picked).length) rec.react = picked;
+        }
+      }
+    } catch (e) {}
+    if (own || Object.keys(attrs).length || before || after || keepTags.has(tag) || rec.data !== undefined || rec.react) elements.push(rec);
+    if ((tag === "canvas" || tag === "svg" || tag === "img" || tag === "iframe") && r.width * r.height > 2000) boxes.push({ tag, id: el.id || "", x: rec.x, y: rec.y, w: rec.w, h: rec.h, vis });
+  }
+
+  // Visible text including shadow roots.
+  const texts = [];
+  try {
+    texts.push(document.body ? document.body.innerText : "");
+  } catch (e) {}
+  for (const [el] of all) {
+    if (el.shadowRoot) {
+      try {
+        const s = [...el.shadowRoot.children].map((c) => c.innerText || c.textContent || "").join("\n");
+        if (s.trim()) texts.push(s);
+      } catch (e) {}
+    }
+  }
+
+  // Chart libraries.
+  const libs = {};
+  const tryLib = (name, fn) => {
+    try {
+      const v = fn();
+      if (v !== undefined && v !== null) libs[name] = clone(v, 0);
+    } catch (e) {
+      libs[name + "_error"] = String(e).slice(0, 200);
+    }
+  };
+  if (window.Chart) {
+    tryLib("chartjs", () => {
+      const inst = window.Chart.instances ? Object.values(window.Chart.instances) : [];
+      return inst.map((c) => ({
+        type: c.config && (c.config.type || (c.config._config && c.config._config.type)),
+        labels: c.data && c.data.labels,
+        datasets: ((c.data && c.data.datasets) || []).map((d, i) => {
+          let points = [];
+          try {
+            points = c.getDatasetMeta(i).data.map((el) => ({ x: el.x, y: el.y }));
+          } catch (e) {}
+          return { label: d.label, data: d.data, hidden: !!d.hidden, points };
+        }),
+        canvas: c.canvas && c.canvas.getBoundingClientRect ? (({ x, y, width, height }) => ({ x: x + scrollX, y: y + scrollY, w: width, h: height }))(c.canvas.getBoundingClientRect()) : null,
+      }));
+    });
+  }
+  if (window.echarts) {
+    tryLib("echarts", () =>
+      all
+        .map(([el]) => window.echarts.getInstanceByDom(el))
+        .filter(Boolean)
+        .map((inst) => inst.getOption()),
+    );
+  }
+  tryLib("plotly", () => {
+    const gds = all.map(([el]) => el).filter((el) => el.classList && el.classList.contains("js-plotly-plot"));
+    if (!gds.length) return undefined;
+    return gds.map((gd) => (gd.data || []).map((t) => ({ name: t.name, type: t.type, x: t.x, y: t.y, text: t.text, hovertext: t.hovertext, customdata: t.customdata, hovertemplate: t.hovertemplate })));
+  });
+  if (window.Highcharts) {
+    tryLib("highcharts", () =>
+      (window.Highcharts.charts || []).filter(Boolean).map((c) => ({
+        categories: c.xAxis && c.xAxis[0] && c.xAxis[0].categories,
+        series: c.series.map((s) => ({ name: s.name, data: s.options && s.options.data, points: (s.points || []).map((p) => ({ x: p.x, y: p.y, category: p.category, name: p.name })) })),
+      })),
+    );
+  }
+  if (window.Apex && window.Apex._chartInstances) {
+    tryLib("apex", () => window.Apex._chartInstances.map((c) => ({ series: c.chart.w.config.series, labels: c.chart.w.globals.labels, categories: c.chart.w.globals.categoryLabels })));
+  }
+  if (window.VEGA_DEBUG) {
+    tryLib("vega", () => {
+      const view = window.VEGA_DEBUG.view;
+      const out = { spec: window.VEGA_DEBUG.vegaLiteSpec || window.VEGA_DEBUG.spec };
+      if (view && view.getState) out.data = view.getState({ data: () => true, signals: () => false }).data;
+      return out;
+    });
+  }
+  if (window.Bokeh && window.Bokeh.documents) {
+    tryLib("bokeh", () =>
+      window.Bokeh.documents.map((d) => [...(d._all_models ? d._all_models.values() : [])].filter((m) => m.data).map((m) => m.data)),
+    );
+  }
+
+  // Globals the page added (compare with a clean frame's window).
+  const globals = {};
+  try {
+    const iframe = document.createElement("iframe");
+    iframe.style.display = "none";
+    document.documentElement.appendChild(iframe);
+    const clean = new Set(Object.getOwnPropertyNames(iframe.contentWindow));
+    iframe.remove();
+    const skip = new Set(["__nc", "Chart", "echarts", "Plotly", "Highcharts", "d3", "Apex", "ApexCharts", "vega", "vegaEmbed", "vl", "Bokeh", "google", "React", "ReactDOM", "Vue", "jQuery", "$", "_", "moment", "dayjs", "litHtml", "__REACT_DEVTOOLS_GLOBAL_HOOK__"]);
+    let n = 0;
+    for (const key of Object.getOwnPropertyNames(window)) {
+      if (clean.has(key) || skip.has(key) || /^(webkit|on)/.test(key)) continue;
+      let v;
+      try {
+        v = window[key];
+      } catch (e) {
+        continue;
+      }
+      if (typeof v === "function" || v === null || v === undefined) continue;
+      if (typeof Node !== "undefined" && v instanceof Node) continue;
+      const c = clone(v, 1);
+      if (c !== undefined) globals[key] = c;
+      if (++n > 200) break;
+    }
+  } catch (e) {
+    globals.__error = String(e).slice(0, 200);
+  }
+
+  return {
+    url: location.href,
+    title: document.title,
+    text: texts.join("\n"),
+    elements,
+    boxes,
+    libs,
+    globals,
+    scroll: { w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight },
+  };
+}
+
+
+===== parse.py =====
+"""Turn a capture (capture.json from extract.py) into candidate report values.
+
+    python parse.py RUN_DIR      writes RUN_DIR/candidates.json and prints a summary
+
+Evidence, strongest first (weights in SOURCE_WEIGHT):
+  tooltip   text that appeared while the mouse hovered (DOM tooltips or canvas-drawn ones)
+  library   data held by Chart.js / ECharts / Plotly / Highcharts / D3 / React props
+  runtime   JSON the page parsed, base64 it decoded, data it decrypted, worker messages
+  network   response bodies (JSON, CSV, JSON embedded in HTML/JS)
+  labels    value labels drawn next to x-axis labels (pairs by x position)
+  dom       titles, aria-labels, data-* attributes, table rows, page text
+Each date code gets the value with the most weighted votes. Tooltips count most because they
+are what a person reading the chart sees; hidden tables and stray JSON can be decoys.
+"""
+
+from __future__ import annotations
+
+import collections
+import csv
+import io
+import json
+import pathlib
+import re
+import sys
+
+MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+CODE_PATTERNS = [
+    ("D-number", r"D\d{1,3}"),
+    ("ISO date", r"\d{4}-\d{2}-\d{2}"),
+    ("prefix-number", r"[A-Z]{1,4}[-_]?\d{1,4}"),
+    ("Month day", rf"(?:{MONTHS})[a-z]*\.? \d{{1,2}}"),
+    ("day Month", rf"\d{{1,2}} (?:{MONTHS})[a-z]*"),
+    ("Day n", r"Day ?\d{1,3}"),
+    ("m/d", r"\d{1,2}/\d{1,2}(?:/\d{2,4})?"),
+]
+
+
+def code_regex(body: str) -> re.Pattern:
+    # Not part of a longer token: "NC-D3-7781" is an ID, not date code D3.
+    return re.compile(rf"(?<![A-Za-z0-9-]){body}(?![A-Za-z0-9]|-[A-Za-z0-9])")
+
+
+CODE_RES = [(name, code_regex(body)) for name, body in CODE_PATTERNS]
+
+SOURCE_WEIGHT = {"tooltip": 5.0, "dom-title": 4.0, "library": 3.0, "element-data": 3.0, "runtime": 2.0, "network": 2.0, "globals": 2.0, "labels": 2.0, "websocket": 2.0, "dom-attr": 1.5, "dom-table": 1.0, "dom-text": 0.7}
+
+REV_RE = re.compile(r"rev|sales|income|turnover|earning|gmv|takings", re.I)
+OTHER_RE = re.compile(
+    r"cost|expense|spend|profit|margin|target|goal|forecast|budget|plan|units?\b|orders?\b|qty|quantit|visit|user|session|click|view|count|"
+    r"rate|pct|percent|%|avg|average|mean|median|change|delta|growth|diff|\bvs\b|index|rank|share|total|cumul|running|ytd|mtd|refund|return",
+    re.I,
+)
+NUM_RE = re.compile(
+    r"(?P<cur>US\$|\$|USD|₹|Rs\.?|INR|€|£)?\s?(?P<num>[-−]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-−]?\d+(?:\.\d+)?)"
+    r"(?P<suf>\s?(?:[kKmM]|bn|BN|B)(?![A-Za-z]))?(?P<cur2>\s?(?:USD|dollars))?(?P<pct>\s?%)?"
+)
+ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍⁠﻿­"), None)
+
+
+def normalize(text: str) -> str:
+    text = str(text).translate(ZERO_WIDTH)
+    text = re.sub(r"(?<=\d)[     ](?=\d{3}(?!\d))", ",", text)
+    text = text.replace(" ", " ").replace(" ", " ").replace(" ", " ").replace("−", "-")
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    return re.sub(r"<[^>]{1,200}>", " ", text)
+
+
+def segments(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"[\n\r]+|\s[|·•;]\s|\s[–—-]\s|\t", text) if s.strip()]
+
+
+def _scale(num: float, suffix: str | None) -> float:
+    s = (suffix or "").strip().lower()
+    return num * {"k": 1e3, "m": 1e6, "b": 1e9, "bn": 1e9}.get(s, 1)
+
+
+def pick_value(text: str, code_re: re.Pattern) -> tuple[int, bool] | None:
+    """The revenue value in one tooltip: (whole dollars, approximate?)."""
+    stripped = code_re.sub(" ", text)
+    cands = []
+    for seg in segments(stripped):
+        rev = bool(REV_RE.search(seg))
+        other = bool(OTHER_RE.search(seg)) and not rev
+        for m in NUM_RE.finditer(seg):
+            if m.group("pct"):
+                continue
+            raw = m.group("num").replace(",", "").replace("−", "-")
+            if raw.startswith("-"):
+                continue  # revenue is never negative; "-7781" is usually the tail of an ID
+            try:
+                num = float(raw)
+            except ValueError:
+                continue
+            cur = bool(m.group("cur") or m.group("cur2"))
+            digits = len(re.sub(r"\D", "", raw.split(".")[0]))
+            if not cur and digits < 3:
+                continue
+            cands.append({"value": _scale(num, m.group("suf")), "cur": cur, "suf": bool((m.group("suf") or "").strip()), "rev": rev, "other": other})
+    if not cands:
+        return None
+    revs = [c for c in cands if c["rev"]]
+    pool = revs or [c for c in cands if not c["other"]]
+    if not pool:
+        return None
+    pool = [c for c in pool if c["cur"]] or pool
+    if len({round(c["value"]) for c in pool}) > 1 and not revs:
+        return None  # several unlabelled numbers: ambiguous
+    best = pool[0]
+    return round(best["value"]), best["suf"]
+
+
+def pairs_in_text(text: str, code_re: re.Pattern) -> list[tuple[str, int, bool]]:
+    if not text:
+        return []
+    text = normalize(text)
+    codes = list(dict.fromkeys(m.group(0) for m in code_re.finditer(text)))
+    if not codes:
+        return []
+    if len(codes) == 1:
+        v = pick_value(text, code_re)
+        return [(codes[0], *v)] if v else []
+    out = []
+    for seg in segments(text):
+        seg_codes = list(dict.fromkeys(m.group(0) for m in code_re.finditer(seg)))
+        if len(seg_codes) == 1:
+            v = pick_value(seg, code_re)
+            if v:
+                out.append((seg_codes[0], *v))
+    return out
+
+
+# ---------------------------------------------------------------- tooltips
+def tooltip_blobs(logs: list[dict]) -> list[tuple[str, str]]:
+    """Texts that appeared while hovering, one per tooltip or per mouse position."""
+    blobs: list[tuple[str, str]] = []
+    groups: dict[tuple, list[str]] = collections.defaultdict(list)
+    for e in logs:
+        if e.get("k") != "mut" or e.get("p") == "load" or e.get("tag") in ("HTML", "BODY", "HEAD"):
+            continue
+        s, ps = e.get("s") or "", e.get("ps") or ""
+        if len(s) > 600:
+            continue  # a whole panel re-rendered, not a tooltip
+        blobs.append(("mut", ps or s))
+        if ps and s and s != ps:
+            blobs.append(("mut", s))
+        groups[(e.get("frame"), e.get("m"))].append(s)
+    for texts in groups.values():
+        joined = "\n".join(dict.fromkeys(t for t in texts if t))
+        if joined:
+            blobs.append(("mut-group", joined))
+
+    ct = [e for e in logs if e.get("k") == "ct"]
+
+    def sig(e):
+        return (e.get("s"), round(e.get("x", 0)), round(e.get("y", 0)), e.get("cid"))
+
+    draw_groups: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for e in ct:
+        if e.get("p") != "load":
+            draw_groups[(e.get("frame"), e.get("cid"), e.get("m"), e.get("f"))].append(e)
+    freq: collections.Counter = collections.Counter()
+    for g in draw_groups.values():
+        for s in {sig(e) for e in g}:
+            freq[s] += 1
+    n = len(draw_groups)
+    static = {s for s, c in freq.items() if c > 0.5 * n} if n >= 4 else {sig(e) for e in ct if e.get("p") == "load"}
+    for g in draw_groups.values():
+        new = [e for e in sorted(g, key=lambda e: e.get("i", 0)) if sig(e) not in static]
+        if new:
+            blobs.append(("canvas", "\n".join(dict.fromkeys(e.get("s", "") for e in new))))
+    return blobs
+
+
+def choose_code_re(texts: list[str]) -> tuple[str, re.Pattern]:
+    best = (0, CODE_PATTERNS[0][0], CODE_RES[0][1])
+    for idx, (name, rx) in enumerate(CODE_RES):
+        found = set()
+        for t in texts:
+            for code, _v, approx in pairs_in_text(t, rx):
+                if not approx:
+                    found.add(code)
+        if len(found) > best[0]:
+            best = (len(found), name, rx)
+    return best[1], best[2]
+
+
+def tooltip_votes(logs: list[dict], code_re: re.Pattern | None = None):
+    blobs = tooltip_blobs(logs)
+    if code_re is None:
+        _, code_re = choose_code_re([t for _, t in blobs])
+    votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    approx: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    for _kind, text in blobs:
+        for code, value, is_approx in pairs_in_text(text, code_re):
+            (approx if is_approx else votes)[code][value] += 1
+    return votes, approx
+
+
+def tooltip_pairs(logs: list[dict], code_re: re.Pattern | None = None) -> dict[str, int]:
+    votes, _ = tooltip_votes(logs, code_re)
+    return {code: c.most_common(1)[0][0] for code, c in votes.items() if c}
+
+
+# ---------------------------------------------------------------- data mining
+def as_number(v) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        s = normalize(v).strip()
+        m = re.fullmatch(r"(?:US\$|\$|USD\s?)?\s?([-−]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-−]?\d+(?:\.\d+)?)\s?(?:USD)?", s)
+        if m:
+            return float(m.group(1).replace(",", "").replace("−", "-"))
+    return None
+
+
+def field_score(name: str | None) -> float:
+    n = (name or "").lower()
+    if REV_RE.search(n):
+        return 1.0
+    if OTHER_RE.search(n):
+        return -1.5
+    if n in ("y", "value", "v", "val", "amount", "usd", "dollars", "data", "1"):
+        return 0.3
+    return 0.0
+
+
+class Miner:
+    """Finds code -> number tables anywhere inside JSON-like data."""
+
+    def __init__(self, code_re: re.Pattern):
+        self.code_re = code_re
+        self.tables: list[dict] = []
+
+    def is_code(self, v) -> bool:
+        return isinstance(v, str) and len(v) <= 24 and bool(self.code_re.fullmatch(v.strip()))
+
+    def add(self, origin: str, path: str, field: str | None, values: dict) -> None:
+        clean = {k.strip(): v for k, v in values.items() if v is not None}
+        if len(clean) >= 3:
+            self.tables.append({"origin": origin, "path": path, "field": field, "values": clean})
+
+    def mine(self, obj, origin: str, path: str = "$", depth: int = 0, parent_name: str | None = None) -> None:
+        if depth > 14:
+            return
+        if isinstance(obj, dict):
+            coded = {k: as_number(v) for k, v in obj.items() if self.is_code(k)}
+            if len([v for v in coded.values() if v is not None]) >= 3:
+                self.add(origin, path, parent_name, coded)
+            name = next((obj[k] for k in ("label", "name", "key", "id", "series", "title") if isinstance(obj.get(k), str)), None)
+            self._parallel(obj, origin, path)
+            for k, v in list(obj.items())[:2000]:
+                self.mine(v, origin, f"{path}.{k}", depth + 1, name or k)
+        elif isinstance(obj, list):
+            items = obj[:5000]
+            dicts = [x for x in items if isinstance(x, dict)]
+            if len(items) >= 3 and len(dicts) >= 0.8 * len(items):
+                keys = collections.Counter(k for d in dicts for k in d)
+                code_fields = [k for k, c in keys.items() if c >= 0.8 * len(dicts) and sum(self.is_code(d.get(k)) for d in dicts) >= 0.8 * len(dicts)]
+                num_fields = [k for k, c in keys.items() if c >= 0.8 * len(dicts) and sum(as_number(d.get(k)) is not None for d in dicts) >= 0.8 * len(dicts)]
+                for cf in code_fields:
+                    for nf in num_fields:
+                        if nf != cf:
+                            self.add(origin, path, nf, {str(d.get(cf)): as_number(d.get(nf)) for d in dicts if self.is_code(d.get(cf))})
+            lists = [x for x in items if isinstance(x, list) and len(x) >= 2]
+            if len(items) >= 3 and len(lists) >= 0.8 * len(items):
+                for ci in range(min(len(lists[0]), 4)):
+                    if sum(self.is_code(x[ci]) for x in lists if len(x) > ci) >= 0.8 * len(lists):
+                        for ni in range(min(len(lists[0]), 6)):
+                            if ni != ci and sum(as_number(x[ni]) is not None for x in lists if len(x) > ni) >= 0.8 * len(lists):
+                                self.add(origin, path, f"{parent_name or ''}[{ni}]", {str(x[ci]): as_number(x[ni]) for x in lists if len(x) > max(ci, ni) and self.is_code(x[ci])})
+            for i, v in enumerate(items):
+                self.mine(v, origin, f"{path}[{i}]", depth + 1, parent_name)
+        elif isinstance(obj, str):
+            s = obj.strip()
+            if len(s) > 20 and s[:1] in "[{":
+                try:
+                    self.mine(json.loads(s), origin, path + "<json>", depth + 1, parent_name)
+                except ValueError:
+                    pass
+
+    def _parallel(self, obj: dict, origin: str, path: str) -> None:
+        """labels: [codes] next to data arrays of the same length anywhere below (Chart.js, ECharts, Plotly)."""
+        code_arrays, num_arrays = [], []
+
+        def collect(o, p, d, name):
+            if d > 4:
+                return
+            if isinstance(o, list) and len(o) >= 3:
+                if sum(self.is_code(x) for x in o) >= 0.9 * len(o):
+                    code_arrays.append((p, o))
+                elif sum(as_number(x) is not None for x in o) >= 0.9 * len(o):
+                    num_arrays.append((p, o, name))
+                elif all(isinstance(x, dict) for x in o):
+                    for i, x in enumerate(o[:50]):
+                        collect(x, f"{p}[{i}]", d + 1, name)
+            elif isinstance(o, dict):
+                nm = next((o[k] for k in ("label", "name", "key", "id", "series", "title") if isinstance(o.get(k), str)), name)
+                for k, v in o.items():
+                    collect(v, f"{p}.{k}", d + 1, nm if nm != name else k)
+
+        collect(obj, path, 0, None)
+        for cp, codes in code_arrays:
+            for np_, nums, name in num_arrays:
+                if len(nums) == len(codes):
+                    self.add(origin, np_, name, {str(c): as_number(v) for c, v in zip(codes, nums)})
+
+
+def json_blobs_in_text(text: str, limit: int = 400) -> list:
+    """JSON (or simple JS object literals) embedded in HTML/JS text."""
+    out = []
+    if not text or len(text) > 5_000_000:
+        return out
+    for m in re.finditer(r"<script[^>]*type=[\"']application/(?:ld\+)?json[\"'][^>]*>(.*?)</script>", text, re.S | re.I):
+        try:
+            out.append(json.loads(m.group(1)))
+        except ValueError:
+            pass
+    starts = [m.start() for m in re.finditer(r"[\[{]\s*[\[{\"'A-Za-z_]", text)][:4000]
+    taken_until = -1
+    for st in starts:
+        if st < taken_until or len(out) >= limit:
+            continue
+        depth, i, in_str, quote = 0, st, False, ""
+        while i < len(text) and i - st < 2_000_000:
+            ch = text[i]
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == quote:
+                    in_str = False
+            elif ch in "\"'":
+                in_str, quote = True, ch
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        chunk = text[st : i + 1]
+        if len(chunk) < 30:
+            continue
+        for attempt in (chunk, _js_to_json(chunk)):
+            try:
+                out.append(json.loads(attempt))
+                taken_until = i
+                break
+            except ValueError:
+                continue
+    return out
+
+
+def _js_to_json(s: str) -> str:
+    s = re.sub(r"([{,]\s*)([A-Za-z_$][\w$]*)\s*:", r'\1"\2":', s)
+    s = re.sub(r"'([^'\\]*)'", r'"\1"', s)
+    return re.sub(r",\s*([}\]])", r"\1", s)
+
+
+def csv_rows(text: str) -> list:
+    try:
+        sample = text[:5000]
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        rows = list(csv.reader(io.StringIO(text), dialect))
+    except csv.Error:
+        return []
+    if len(rows) < 3:
+        return []
+    header = rows[0]
+    if all(as_number(h) is None for h in header):
+        return [dict(zip(header, r)) for r in rows[1:]]
+    return rows
+
+
+# ---------------------------------------------------------------- assignment ID
+ASSIGN_RES = [
+    (5, re.compile(r"assignment(?:[\s_-]*id)?\s*[:#=]\s*[\"'“”‘’`]?([A-Za-z0-9][A-Za-z0-9._:/-]{2,80})", re.I)),
+    (4, re.compile(r"assignment(?:[\s_-]*id)?\s+(?:is\s+)?[\"'“”‘’`]?([A-Za-z0-9][A-Za-z0-9._:/-]{2,80})", re.I)),
+    (3, re.compile(r"(?:chart|report|task|puzzle|dataset|challenge)[\s_-]*(?:id|code)\s*[:#=]\s*[\"'“”‘’`]?([A-Za-z0-9][A-Za-z0-9._:/-]{2,80})", re.I)),
+    (2, re.compile(r"\bID\s*[:#=]\s*[\"'“”‘’`]?([A-Za-z0-9][A-Za-z0-9._:/-]{2,80})")),
+]
+ASSIGN_KEY = re.compile(r"^(?:assignment(?:_?id)?|assignmentId|chart_?id|chartId|report_?id|reportId)$", re.I)
+STOP = {"the", "and", "with", "your", "this", "that", "shown", "from", "for", "id", "ids", "values", "value", "json", "object", "date", "dates"}
+
+
+def plausible_id(tok: str) -> str | None:
+    tok = tok.strip().rstrip(".:,;-_/)")
+    if tok.lower() in STOP or len(tok) < 3:
+        return None
+    if re.search(r"\d", tok) or ("-" in tok and len(tok) >= 5) or (tok.isupper() and len(tok) >= 5):
+        return tok
+    return None
+
+
+def find_assignments(text_sources: list[tuple[str, str]], json_sources: list) -> list[str]:
+    """Rank assignment-ID guesses. The ID is "shown on your chart", so visible text (page or canvas)
+    dominates; hidden attributes count a little and a JSON "assignment" key only breaks ties
+    (hidden JSON is where a decoy would live)."""
+    best: dict[str, dict[str, float]] = collections.defaultdict(lambda: {"visible": 0.0, "hidden": 0.0, "json": 0.0, "hits": 0.0})
+    for kind, text in text_sources:
+        if not text:
+            continue
+        text = normalize(text)
+        for score, rx in ASSIGN_RES:
+            for m in rx.finditer(text):
+                tok = plausible_id(m.group(1))
+                if tok:
+                    rec = best[tok]
+                    rec[kind] = max(rec[kind], score)
+                    rec["hits"] += 1 if kind == "visible" else 0
+
+    def walk(o, depth=0):
+        if depth > 10:
+            return
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if ASSIGN_KEY.match(str(k)) and isinstance(v, (str, int)):
+                    tok = plausible_id(str(v))
+                    if tok:
+                        best[tok]["json"] = 1.0
+                walk(v, depth + 1)
+        elif isinstance(o, list):
+            for v in o[:2000]:
+                walk(v, depth + 1)
+
+    for j in json_sources:
+        walk(j)
+    ranked = sorted(best.items(), key=lambda kv: -(3 * kv[1]["visible"] + 0.5 * kv[1]["hidden"] + 2 * kv[1]["json"] + 0.01 * min(kv[1]["hits"], 50)))
+    return [tok for tok, _ in ranked]
+
+
+# ---------------------------------------------------------------- build
+def expected_codes(codes: set[str]) -> set[str] | None:
+    """For codes like D01..D30 (one prefix, numbered): every code from the lowest to the highest.
+    Returns None when the codes are not a numbered series, so completeness can't be judged."""
+    parts = [re.fullmatch(r"([A-Za-z_-]*?)(\d+)", c) for c in codes]
+    if len(codes) < 3 or not all(parts):
+        return None
+    prefixes = {m.group(1) for m in parts}
+    widths = {len(m.group(2)) for m in parts if m.group(2).startswith("0")} or {0}
+    if len(prefixes) != 1 or len(widths) != 1:
+        return None
+    prefix, width = prefixes.pop(), widths.pop()
+    nums = [int(m.group(2)) for m in parts]
+    if max(nums) - min(nums) > 400:
+        return None
+    return {f"{prefix}{n:0{width}d}" if width else f"{prefix}{n}" for n in range(min(nums), max(nums) + 1)}
+
+
+def natural_key(code: str):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", code)]
+
+
+def to_int_values(values: dict) -> dict[str, int]:
+    out = {}
+    for k, v in values.items():
+        if isinstance(v, (int, float)):
+            out[k] = int(round(v))
+    return out
+
+
+def build(cap: dict, run_dir: pathlib.Path | None = None) -> dict:
+    logs = cap.get("logs", [])
+    frames = [f.get("data") or {} for f in (cap.get("frames_post") or []) + (cap.get("frames_extra") or []) + (cap.get("frames_pre") or [])]
+    frames = [f for f in frames if isinstance(f, dict) and "error" not in f]
+
+    blobs = tooltip_blobs(logs)
+    code_name, code_re = choose_code_re([t for _, t in blobs])
+    tip_votes, tip_approx = tooltip_votes(logs, code_re)
+
+    # Collect JSON-ish data with its origin.
+    data_sources: list[tuple[str, str, object]] = []  # (kind, label, data)
+    for i, fr in enumerate(frames):
+        for name, lib in (fr.get("libs") or {}).items():
+            if not name.endswith("_error"):
+                data_sources.append(("library", f"frame{i}:{name}", lib))
+        el_data = [el["data"] for el in fr.get("elements", []) if "data" in el]
+        if el_data:
+            data_sources.append(("element-data", f"frame{i}:__data__", el_data))
+        react = [el["react"] for el in fr.get("elements", []) if "react" in el]
+        if react:
+            data_sources.append(("element-data", f"frame{i}:react", react))
+        if fr.get("globals"):
+            data_sources.append(("globals", f"frame{i}:globals", fr["globals"]))
+        for el in fr.get("elements", []):
+            if el.get("tag") == "script" and el.get("own"):
+                for j in json_blobs_in_text(el["own"]):
+                    data_sources.append(("network", f"frame{i}:inline-script", j))
+    for e in logs:
+        if e.get("k") in ("json", "atob", "decode", "decrypt", "resp", "worker"):
+            s = (e.get("s") or "").strip()
+            if s[:1] in "[{":
+                try:
+                    data_sources.append(("runtime", f"log:{e['k']}", json.loads(s)))
+                    continue
+                except ValueError:
+                    pass
+            rows = csv_rows(s) if "\n" in s else []
+            if rows:
+                data_sources.append(("runtime", f"log:{e['k']}:csv", rows))
+    for w in cap.get("websocket", []):
+        try:
+            data_sources.append(("websocket", "ws", json.loads(w.get("data", ""))))
+        except ValueError:
+            pass
+    if run_dir is not None:
+        for rec in cap.get("network", []):
+            if not rec.get("file"):
+                continue
+            path = run_dir / "network" / rec["file"]
+            try:
+                text = path.read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            ctype = (rec.get("type") or "").lower()
+            stripped = text.strip()
+            if "json" in ctype or stripped[:1] in "[{":
+                try:
+                    data_sources.append(("network", rec["file"], json.loads(stripped)))
+                    continue
+                except ValueError:
+                    pass
+            if "csv" in ctype or rec["file"].lower().endswith(".csv"):
+                rows = csv_rows(text)
+                if rows:
+                    data_sources.append(("network", rec["file"] + ":csv", rows))
+                    continue
+            if any(t in ctype for t in ("html", "javascript", "text")):
+                for j in json_blobs_in_text(text):
+                    data_sources.append(("network", rec["file"] + ":embedded", j))
+
+    # If tooltips gave nothing, pick the code pattern from the data instead.
+    if not tip_votes:
+        best = (0, code_name, code_re)
+        for name, rx in CODE_RES:
+            m = Miner(rx)
+            for _kind, label, data in data_sources:
+                m.mine(data, label)
+            n = max((len(t["values"]) for t in m.tables), default=0)
+            if n > best[0]:
+                best = (n, name, rx)
+        code_name, code_re = best[1], best[2]
+
+    miner = Miner(code_re)
+    kinds: dict[str, str] = {}
+    for kind, label, data in data_sources:
+        before = len(miner.tables)
+        miner.mine(data, label)
+        for t in miner.tables[before:]:
+            kinds[id(t)] = kind
+
+    sources: list[dict] = []
+    if tip_votes:
+        sources.append({"name": "tooltip", "kind": "tooltip", "weight": SOURCE_WEIGHT["tooltip"], "values": {c: v.most_common(1)[0][0] for c, v in tip_votes.items()}})
+    seen_tables = set()
+    for t in miner.tables:
+        values = to_int_values(t["values"])
+        key = json.dumps(values, sort_keys=True)
+        kind = kinds.get(id(t), "network")
+        if key in seen_tables:
+            continue
+        seen_tables.add(key)
+        fractional = sum(1 for v in t["values"].values() if isinstance(v, float) and abs(v - round(v)) > 1e-6)
+        weight = SOURCE_WEIGHT.get(kind, 1.0) + field_score(t["field"]) - (1.0 if fractional > len(values) / 2 else 0)
+        sources.append({"name": f"{kind}:{t['origin']}:{t['path']}:{t['field']}", "kind": kind, "weight": max(0.2, weight), "values": values})
+
+    # DOM evidence: native tooltips (<title>, title=), attributes, table rows, value labels by axis label.
+    title_votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    attr_votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    table_votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    text_votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    axis_codes: set[str] = set()
+    for fr in frames:
+        els = fr.get("elements", [])
+        for el in els:
+            own = el.get("own") or ""
+            if el.get("tag") == "script":
+                continue
+            if own and code_re.fullmatch(own.strip()) and el.get("vis"):
+                axis_codes.add(own.strip())
+            attrs = el.get("attrs") or {}
+            if attrs.get("title"):
+                for code, value, approx in pairs_in_text(attrs["title"], code_re):
+                    if not approx:
+                        title_votes[code][value] += 1
+            for attr in ("aria-label", "data-tooltip", "data-tip", "data-title", "data-label", "alt"):
+                if attrs.get(attr):
+                    for code, value, approx in pairs_in_text(attrs[attr], code_re):
+                        if not approx:
+                            (title_votes if attr in ("data-tooltip", "data-tip") else attr_votes)[code][value] += 1
+            if el.get("tag") in ("title", "desc") and own:
+                for code, value, approx in pairs_in_text(own, code_re):
+                    if not approx:
+                        title_votes[code][value] += 1
+            for pseudo in ("before", "after"):
+                if el.get(pseudo):
+                    for code, value, approx in pairs_in_text(el[pseudo].strip('"'), code_re):
+                        if not approx:
+                            attr_votes[code][value] += 1
+        # table rows: consecutive td/th own texts on the same y
+        rows = collections.defaultdict(list)
+        for el in els:
+            if el.get("tag") in ("td", "th") and el.get("own"):
+                rows[(round(el.get("y", 0)), el.get("depth"))].append(el)
+        for cells in rows.values():
+            line = " | ".join(c["own"] for c in sorted(cells, key=lambda c: c.get("x", 0)))
+            for code, value, approx in pairs_in_text(line, code_re):
+                if not approx:
+                    table_votes[code][value] += 1
+        for line in (fr.get("text") or "").splitlines():
+            for code, value, approx in pairs_in_text(line, code_re):
+                if not approx:
+                    text_votes[code][value] += 1
+        axis_codes |= label_pairs(els, code_re, text_votes=None, out_votes=None)
+    # canvas static texts: axis codes and value labels by x position
+    canvas_labels = collections.defaultdict(list)
+    for e in logs:
+        if e.get("k") == "ct" and e.get("p") == "load":
+            canvas_labels[e.get("cid")].append(e)
+    label_votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    for entries in canvas_labels.values():
+        last = {}
+        for e in entries:
+            last[(e.get("s"), e.get("cid"))] = e
+        texts = list(last.values())
+        for e in texts:
+            if code_re.fullmatch((e.get("s") or "").strip()):
+                axis_codes.add(e["s"].strip())
+        _align(texts, code_re, label_votes)
+    for fr in frames:
+        els = [el for el in fr.get("elements", []) if el.get("own") and el.get("vis")]
+        _align([{"s": el["own"], "x": el["x"] + el["w"] / 2, "y": el["y"] + el["h"] / 2} for el in els], code_re, label_votes)
+
+    for name, votes in (("dom-title", title_votes), ("dom-attr", attr_votes), ("dom-table", table_votes), ("dom-text", text_votes), ("labels", label_votes)):
+        if len(votes) >= 3:
+            sources.append({"name": name, "kind": name, "weight": SOURCE_WEIGHT[name], "values": {c: v.most_common(1)[0][0] for c, v in votes.items()}})
+
+    # Reference codes: what the chart itself shows (tooltips, chart-library data, axis labels).
+    ref: set[str] = set()
+    for s in sources:
+        if s["kind"] in ("tooltip", "dom-title", "library", "element-data"):
+            ref |= set(s["values"])
+    if not ref:
+        ref = set(axis_codes)
+    if not ref:
+        strongest = max(sources, key=lambda s: (s["weight"], len(s["values"])), default=None)
+        ref = set(strongest["values"]) if strongest else set()
+    if axis_codes and ref and len(axis_codes - ref) and len(axis_codes & ref) >= 0.8 * len(axis_codes):
+        ref |= {c for c in axis_codes if any(c in s["values"] for s in sources)}
+    codes = sorted(ref, key=natural_key)
+
+    # Weighted vote per code.
+    consensus, confidence = {}, {}
+    for code in codes:
+        tally: collections.Counter = collections.Counter()
+        for s in sources:
+            if code in s["values"]:
+                tally[s["values"][code]] += s["weight"]
+        if tally:
+            (value, w), *rest = tally.most_common()
+            consensus[code] = value
+            confidence[code] = round(w / sum(tally.values()), 3)
+
+    candidates = []
+
+    def add(name, values):
+        filled = {c: values.get(c, consensus.get(c)) for c in codes}
+        filled = {c: v for c, v in filled.items() if v is not None}
+        if not filled:
+            return
+        key = json.dumps(filled, sort_keys=True)
+        if any(json.dumps(c["values"], sort_keys=True) == key for c in candidates):
+            return
+        candidates.append({"name": name, "values": filled, "coverage": round(len(filled) / max(1, len(codes)), 3)})
+
+    add("consensus", consensus)
+    for s in sorted(sources, key=lambda s: -s["weight"]):
+        if s["weight"] >= 1.0 and len(set(s["values"]) & set(codes)) >= 0.8 * max(1, len(codes)):
+            add(s["name"], s["values"])
+
+    # Assignment ID
+    text_sources: list[tuple[str, str]] = []
+    for fr in frames:
+        text_sources.append(("visible", fr.get("text", "")))
+        text_sources.append(("visible", fr.get("title", "")))
+        for el in fr.get("elements", []):
+            if el.get("tag") == "script":
+                continue
+            for v in (el.get("attrs") or {}).values():
+                text_sources.append(("hidden", v))
+            if el.get("own"):
+                text_sources.append(("visible" if el.get("vis") else "hidden", el["own"]))
+    text_sources.append(("visible", "\n".join(dict.fromkeys(e.get("s", "") for e in logs if e.get("k") == "ct"))))
+    assignments = find_assignments(text_sources, [d for _k, _l, d in data_sources])
+
+    return {
+        "code_pattern": code_name,
+        "codes": codes,
+        "axis_codes": sorted(axis_codes, key=natural_key),
+        "assignments": assignments[:10],
+        "candidates": candidates[:8],
+        "confidence": confidence,
+        "tooltip_conflicts": {c: dict(v) for c, v in tip_votes.items() if len(v) > 1},
+        "tooltip_approx_only": sorted(set(tip_approx) - set(tip_votes), key=natural_key),
+        "sources": [{k: v for k, v in s.items() if k != "values"} | {"n": len(s["values"])} for s in sources],
+    }
+
+
+def label_pairs(els, code_re, text_votes=None, out_votes=None) -> set[str]:
+    return {el["own"].strip() for el in els if el.get("own") and el.get("vis") and code_re.fullmatch(el["own"].strip())}
+
+
+def _align(texts: list[dict], code_re: re.Pattern, votes) -> None:
+    """Value labels (e.g. "$12,345" above a bar) paired with the x-axis label in the same column."""
+    codes = [t for t in texts if code_re.fullmatch((t.get("s") or "").strip())]
+    if len(codes) < 3:
+        return
+    xs = sorted(t["x"] for t in codes)
+    gaps = [b - a for a, b in zip(xs, xs[1:]) if b - a > 0.5]
+    if not gaps:
+        return
+    half = sorted(gaps)[len(gaps) // 2] / 2
+    nums = []
+    for t in texts:
+        s = normalize(t.get("s") or "").strip()
+        m = re.fullmatch(r"(?:US\$|\$)\s?([-]?\d{1,3}(?:,\d{3})+|\d{3,})(?:\.\d+)?", s)
+        if m:
+            nums.append((t, float(m.group(1).replace(",", ""))))
+    if len(nums) < 3:
+        return
+    for t, value in nums:
+        near = [c for c in codes if abs(c["x"] - t["x"]) < half * 0.8]
+        if len(near) == 1:
+            votes[near[0]["s"].strip()][round(value)] += 1
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        sys.exit("usage: python parse.py RUN_DIR")
+    run_dir = pathlib.Path(sys.argv[1])
+    cap = json.loads((run_dir / "capture.json").read_text(encoding="utf-8"))
+    result = build(cap, run_dir)
+    (run_dir / "candidates.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"code pattern: {result['code_pattern']}, {len(result['codes'])} codes, assignments: {result['assignments'][:3]}")
+    for c in result["candidates"]:
+        print(f"  {c['name'][:80]:80s} coverage {c['coverage']}")
+    for s in result["sources"]:
+        print(f"  source {s['name'][:70]:70s} weight {s['weight']:.1f} n={s['n']}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== publish.py =====
+"""Publish report.json, README.md and extract.txt to the public report repo; return a commit permalink.
+
+The grader wants "a public GitHub permalink to report.json at a commit, not a branch", with
+README.md and extract.txt in the same commit. Each publish rewrites all three files (README.md
+records the run, extract.txt carries the extraction code), commits as the configured git user,
+pushes, waits until raw.githubusercontent.com serves that commit, and returns
+https://github.com/OWNER/REPO/blob/SHA/report.json
+
+The repo is created with `gh` on first use and cloned into _private/report-repo (git-ignored).
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import subprocess
+import time
+
+import requests
+
+from common import HERE, PRIVATE, UA, log, secrets, stamp
+
+REPO_DIR = PRIVATE / "report-repo"
+EXTRACT_FILES = ["agent_prompt.md", "watch.py", "solve.py", "extract.py", "hooks.js", "introspect.js", "parse.py", "publish.py", "submit_report.py", "common.py"]
+TOKEN_RE = re.compile(r"quizSign=[A-Za-z0-9._~%+/=-]{12,}")
+
+
+def _run(cmd: list[str], cwd: pathlib.Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if check and res.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:3])} failed: {(res.stderr or res.stdout).strip()[:600]}")
+    return res
+
+
+def git(*args: str, check: bool = True) -> str:
+    return _run(["git", *args], cwd=REPO_DIR, check=check).stdout.strip()
+
+
+def natural_key(code: str):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", code)]
+
+
+def ensure_repo(slug: str) -> None:
+    if (REPO_DIR / ".git").exists():
+        if git("rev-parse", "--verify", "HEAD", check=False):
+            git("pull", "--rebase", "--quiet", check=False)
+        return
+    if _run(["gh", "repo", "view", slug, "--json", "name"], check=False).returncode != 0:
+        log(f"creating public repo {slug}")
+        _run(["gh", "repo", "create", slug, "--public", "--description", "TDS GA6: exact revenue extracted from an interactive chart (report.json)"])
+    REPO_DIR.parent.mkdir(parents=True, exist_ok=True)
+    _run(["git", "clone", "--quiet", f"https://github.com/{slug}.git", str(REPO_DIR)])
+    if not git("rev-parse", "--verify", "--quiet", "HEAD", check=False):  # empty repo: start on main
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+
+
+def readme(report: dict | None, note: str) -> str:
+    lines = [
+        "# GA6: the chart without a CSV",
+        "",
+        "TDS (IIT Madras, Sep 2026) GA6 asks for the exact daily revenue behind an interactive chart that opens",
+        "at odd hours for a short time. There is no CSV, so an agent on my laptop does it unattended:",
+        "",
+        "1. `watch.py` checks the question's status every 30 seconds.",
+        "2. When a chart opens, `extract.py` loads it in headless Chromium with `hooks.js` injected first. The hooks",
+        "   record text drawn on canvases, tooltip text added to the DOM, and data the page decodes at runtime.",
+        "3. The browser sweeps the mouse across the chart, down through every x-axis label, over every mark, then",
+        "   tries the keyboard and any pager controls, so every day's tooltip appears at least once.",
+        "4. `parse.py` pairs each date code with its revenue. Tooltip text (what a person sees) outweighs chart-library",
+        "   data, network JSON, and DOM labels or tables, which can be decoys.",
+        "5. `publish.py` commits `report.json` here and the permalink is submitted. If a value is still wrong, a",
+        "   Claude Code agent takes over with the captures and the grader's feedback (`agent_prompt.md`).",
+        "",
+        "`extract.txt` holds the full extraction code and the agent instructions for this commit.",
+        "",
+    ]
+    if report:
+        lines += [
+            "## This commit",
+            "",
+            f"- Assignment: `{report['assignment']}`",
+            f"- Values: {len(report['values'])} date codes, whole dollars",
+            f"- Generated: {stamp()}",
+            f"- Method: {note}",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def extract_txt(note: str) -> str:
+    parts = [
+        "EXTRACTION SCRIPT AND AGENT INSTRUCTIONS",
+        f"Generated {stamp()} for: {note}",
+        "",
+        "Reproduce: put your exam email and quizSign in _private/config.json, then run",
+        "    python watch.py            # polls every 30 s and solves when a chart opens",
+        "    python solve.py --url URL  # or run the extraction once on a chart URL",
+        "Requirements: Python 3.11+, `pip install playwright requests`, `python -m playwright install chromium`,",
+        "and the GitHub CLI signed in. The fallback agent is Claude Code (`claude -p`) given agent_prompt.md.",
+        "",
+    ]
+    for name in EXTRACT_FILES:
+        path = HERE / name
+        if path.exists():
+            parts += [f"===== {name} =====", path.read_text(encoding="utf-8"), ""]
+    return "\n".join(parts)
+
+
+def check_no_secrets(cfg: dict, texts: list[str]) -> None:
+    for text in texts:
+        for s in secrets(cfg):
+            if s in text:
+                raise RuntimeError("refusing to publish: a file contains your email or quizSign")
+        if TOKEN_RE.search(text):
+            raise RuntimeError("refusing to publish: a file contains a quizSign=... link")
+
+
+def wait_until_served(slug: str, sha: str, timeout: float = 90) -> None:
+    url = f"https://raw.githubusercontent.com/{slug}/{sha}/report.json"
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if requests.get(url, headers={"User-Agent": UA}, timeout=15).status_code == 200:
+                return
+        except requests.RequestException:
+            pass
+        time.sleep(2)
+    log(f"warning: {url} not served after {timeout}s; submitting anyway")
+
+
+def publish(cfg: dict, assignment: str, values: dict, note: str) -> str:
+    slug = cfg["report_repo"]
+    ensure_repo(slug)
+    report = {"assignment": str(assignment), "values": {k: int(values[k]) for k in sorted(values, key=natural_key)}}
+    files = {
+        "report.json": json.dumps(report, indent=2) + "\n",
+        "README.md": readme(report, note),
+        "extract.txt": extract_txt(note),
+    }
+    check_no_secrets(cfg, list(files.values()))
+    for name, text in files.items():
+        (REPO_DIR / name).write_text(text, encoding="utf-8", newline="\n")
+    git("add", *files)
+    if git("status", "--porcelain"):
+        git("commit", "--quiet", "-m", f"Report {report['assignment']}: {len(report['values'])} values ({note[:60]})")
+    branch = git("symbolic-ref", "--short", "HEAD", check=False) or "main"
+    for attempt in range(4):
+        res = _run(["git", "push", "--quiet", "-u", "origin", branch], cwd=REPO_DIR, check=False)
+        if res.returncode == 0:
+            break
+        log(f"push failed ({res.stderr.strip()[:200]}); rebasing and retrying")
+        git("pull", "--rebase", "--quiet", "origin", branch, check=False)
+        time.sleep(2 + attempt * 3)
+    else:
+        raise RuntimeError("git push failed four times")
+    sha = git("rev-parse", "HEAD")
+    wait_until_served(slug, sha)
+    return f"https://github.com/{slug}/blob/{sha}/report.json"
+
+
+def init_repo(cfg: dict) -> str:
+    """Create the repo with README.md and extract.txt (no report yet). Returns the repo URL."""
+    slug = cfg["report_repo"]
+    ensure_repo(slug)
+    files = {"README.md": readme(None, "setup"), "extract.txt": extract_txt("initial setup, before any chart opened")}
+    check_no_secrets(cfg, list(files.values()))
+    for name, text in files.items():
+        (REPO_DIR / name).write_text(text, encoding="utf-8", newline="\n")
+    git("add", *files)
+    if git("status", "--porcelain"):
+        git("commit", "--quiet", "-m", "Explain the night chart agent and add the extraction code")
+    branch = git("symbolic-ref", "--short", "HEAD", check=False) or "main"
+    _run(["git", "push", "--quiet", "-u", "origin", branch], cwd=REPO_DIR)
+    return f"https://github.com/{slug}"
+
+
+if __name__ == "__main__":
+    from common import load_config
+
+    print(init_repo(load_config()))
+
+
+===== submit_report.py =====
+"""Publish one report and grade it: the only way the fallback agent (or you) should submit.
+
+    python submit_report.py REPORT_JSON [--run RUN_DIR] [--note "how the values were found"]
+
+REPORT_JSON is {"assignment": "ID", "values": {"D01": 12345, ...}}. The script commits it to the
+public report repo, submits the commit permalink, prints {"correct", "total", "score"} and appends
+the attempt to RUN_DIR/submissions.json. It never prints your email or quizSign.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+
+from common import AuthError, PRIVATE, load_config, log, set_log_config, stamp, submit
+from publish import publish
+
+
+def record(run_dir: pathlib.Path, entry: dict) -> None:
+    path = run_dir / "submissions.json"
+    history = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    history.append(entry)
+    path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+
+def publish_and_grade(cfg: dict, report: dict, run_dir: pathlib.Path, note: str) -> dict:
+    values = {str(k): int(round(float(v))) for k, v in report["values"].items()}
+    entry = {"time": stamp(), "assignment": report["assignment"], "n": len(values), "note": note}
+    try:
+        permalink = publish(cfg, report["assignment"], values, note)
+        entry["permalink"] = permalink
+        result = submit(cfg, permalink)
+        entry["result"] = result
+        log(f"graded {permalink.rsplit('/blob/', 1)[-1][:12]}: {result}")
+    except AuthError:
+        raise
+    except Exception as exc:
+        entry["error"] = str(exc)
+        log(f"submission error: {exc}")
+    record(run_dir, entry)
+    return entry
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("report", type=pathlib.Path)
+    ap.add_argument("--run", type=pathlib.Path, default=PRIVATE / "manual")
+    ap.add_argument("--note", default="manual submission")
+    args = ap.parse_args()
+    cfg = load_config()
+    set_log_config(cfg)
+    report = json.loads(args.report.read_text(encoding="utf-8"))
+    if not report.get("assignment") or not isinstance(report.get("values"), dict) or not report["values"]:
+        sys.exit('REPORT_JSON must look like {"assignment": "ID", "values": {"D01": 12345}}')
+    args.run.mkdir(parents=True, exist_ok=True)
+    entry = publish_and_grade(cfg, report, args.run, args.note)
+    print(json.dumps({k: v for k, v in entry.items() if k in ("result", "error", "permalink")}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== common.py =====
+"""Shared helpers for the GA6 night chart agent: config, exam API calls and logging.
+
+The exam page (exam.sanand.workers.dev, question q-night-chart-server) uses three endpoints:
+  GET  /night-chart-status?email&quizSign&questionId  -> {active, deadline, score, history}
+  GET  /questionData?email&quizSign&questionId         -> the interactive chart page
+  POST /night-chart-submit {email, quizSign, url}      -> {correct, total, score}
+
+Your email and quizSign live only in _private/config.json (git-ignored). Nothing here prints them.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import pathlib
+import shutil
+import sys
+import urllib.parse
+
+import requests
+
+HERE = pathlib.Path(__file__).resolve().parent
+PRIVATE = HERE / "_private"
+CONFIG_PATH = PRIVATE / "config.json"
+LOG_PATH = PRIVATE / "watch.log"
+RUNS = PRIVATE / "runs"
+
+BASE = "https://exam.sanand.workers.dev"
+QUESTION_ID = "q-night-chart-server"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+DEFAULT_REPORT_REPO = "aryasm13/tds-ga6-night-chart"
+
+
+class AuthError(RuntimeError):
+    """The exam server rejected the quizSign ("Sign in again.")."""
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        sys.exit(f"Missing {CONFIG_PATH}. Export it from the exam page first (see README.md).")
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    for key in ("email", "quizSign"):
+        if not cfg.get(key):
+            sys.exit(f"{CONFIG_PATH} has no {key!r}.")
+    cfg.setdefault("report_repo", DEFAULT_REPORT_REPO)
+    return cfg
+
+
+def secrets(cfg: dict) -> list[str]:
+    """Strings that must never be printed, committed or published."""
+    out = [cfg["email"], cfg["quizSign"], urllib.parse.quote(cfg["email"]), urllib.parse.quote(cfg["quizSign"], safe="")]
+    return sorted({s for s in out if s and len(s) >= 6}, key=len, reverse=True)
+
+
+def redact(text: str, cfg: dict | None) -> str:
+    if not cfg or not isinstance(text, str):
+        return text
+    for s in secrets(cfg):
+        text = text.replace(s, "<redacted>")
+    return text
+
+
+def now_ist() -> dt.datetime:
+    return dt.datetime.now(IST)
+
+
+def stamp() -> str:
+    return now_ist().strftime("%Y-%m-%d %H:%M:%S IST")
+
+
+_CFG_FOR_LOG: dict | None = None
+
+
+def set_log_config(cfg: dict) -> None:
+    global _CFG_FOR_LOG
+    _CFG_FOR_LOG = cfg
+
+
+def log(msg: str) -> None:
+    line = f"[{stamp()}] {redact(str(msg), _CFG_FOR_LOG)}"
+    print(line, flush=True)
+    try:
+        PRIVATE.mkdir(parents=True, exist_ok=True)
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def auth_params(cfg: dict) -> dict:
+    return {"email": cfg["email"], "quizSign": cfg.get("quizSign") or "", "questionId": QUESTION_ID}
+
+
+def chart_url(cfg: dict) -> str:
+    """The "Open your chart" link. It signs you in, so it must never be published."""
+    return f"{BASE}/questionData?{urllib.parse.urlencode(auth_params(cfg))}"
+
+
+def _json(resp: requests.Response) -> dict:
+    try:
+        return resp.json()
+    except ValueError:
+        return {"error": resp.text[:300]}
+
+
+def get_status(cfg: dict) -> dict:
+    resp = requests.get(
+        f"{BASE}/night-chart-status",
+        params=auth_params(cfg),
+        headers={"User-Agent": UA, "Cache-Control": "no-store"},
+        timeout=20,
+    )
+    data = _json(resp)
+    if resp.status_code in (401, 403):
+        raise AuthError(data.get("error") or f"HTTP {resp.status_code}")
+    if not resp.ok:
+        raise RuntimeError(f"status HTTP {resp.status_code}: {data}")
+    return data
+
+
+def submit(cfg: dict, permalink: str) -> dict:
+    """Grade a report permalink. Returns {correct, total, score} or raises with the server's message."""
+    resp = requests.post(
+        f"{BASE}/night-chart-submit",
+        json={"email": cfg["email"], "quizSign": cfg["quizSign"], "url": permalink},
+        headers={"User-Agent": UA, "Content-Type": "application/json"},
+        timeout=90,
+    )
+    data = _json(resp)
+    if resp.status_code in (401, 403) and "sign in" in str(data.get("error", "")).lower():
+        raise AuthError(data.get("error"))
+    if not resp.ok:
+        raise RuntimeError(data.get("error") or f"submit HTTP {resp.status_code}")
+    return data
+
+
+def parse_deadline(status: dict) -> dt.datetime | None:
+    raw = status.get("deadline")
+    if not raw:
+        return None
+    try:
+        if isinstance(raw, (int, float)):
+            return dt.datetime.fromtimestamp(raw / (1000 if raw > 1e11 else 1), IST)
+        return dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(IST)
+    except ValueError:
+        return None
+
+
+def seconds_left(deadline: dt.datetime | None) -> float:
+    if deadline is None:
+        return 15 * 60.0  # unknown deadline: assume a short window
+    return (deadline - now_ist()).total_seconds()
+
+
+def find_claude() -> str | None:
+    """Newest Claude Code binary: $CLAUDE_EXE, the VS Code extension's copy, the npm copy, or PATH."""
+    if os.environ.get("CLAUDE_EXE") and pathlib.Path(os.environ["CLAUDE_EXE"]).exists():
+        return os.environ["CLAUDE_EXE"]
+    home = pathlib.Path.home()
+    candidates = sorted(
+        home.glob(".vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude.exe"),
+        key=lambda p: [int(x) if x.isdigit() else 0 for x in p.parts[-4].split("-")[2].split(".")],
+        reverse=True,
+    )
+    npm = pathlib.Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    for path in [*candidates, npm]:
+        if path.exists():
+            return str(path)
+    return shutil.which("claude")
+
+
+def write_json(path: pathlib.Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
