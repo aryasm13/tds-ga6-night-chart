@@ -1,0 +1,66 @@
+name: Night chart watcher (backup)
+
+# The same watcher as on my laptop (github.com/aryasm13/tds, GA6/02), minus the AI fallback, in case the
+# laptop is asleep when a chart opens. Each run polls for about 5h45m; the schedule keeps one more run
+# queued behind it, so there is no gap. It stops for good once the best score is 1 or GA6 closes.
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: night-chart-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      NIGHT_CHART_EMAIL: ${{ secrets.NIGHT_CHART_EMAIL }}
+      NIGHT_CHART_QUIZSIGN: ${{ secrets.NIGHT_CHART_QUIZSIGN }}
+      NIGHT_CHART_REPORT_REPO: ${{ github.repository }}
+      REPORT_REPO_DIR: ${{ github.workspace }}/report
+    steps:
+      - name: Check out the watcher code
+        if: env.NIGHT_CHART_EMAIL != ''
+        uses: actions/checkout@v4
+        with:
+          repository: aryasm13/tds
+          path: tds
+          sparse-checkout: GA6/02
+
+      - uses: actions/setup-python@v5
+        if: env.NIGHT_CHART_EMAIL != ''
+        with:
+          python-version: "3.12"
+
+      - name: Still needed?
+        id: check
+        if: env.NIGHT_CHART_EMAIL != ''
+        run: |
+          pip install --quiet requests
+          python tds/GA6/02/watch.py --needed >> "$GITHUB_OUTPUT"
+
+      - name: Check out this repo (reports are committed here)
+        if: steps.check.outputs.todo == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: report
+
+      - name: Install Playwright and Chromium
+        if: steps.check.outputs.todo == 'true'
+        run: |
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Watch
+        if: steps.check.outputs.todo == 'true'
+        run: |
+          git -C report config user.name "Arya Mulay"
+          git -C report config user.email "175122823+aryasm13@users.noreply.github.com"
+          cd tds/GA6/02
+          python watch.py --no-agent --max-seconds 20700 --head-start 60
