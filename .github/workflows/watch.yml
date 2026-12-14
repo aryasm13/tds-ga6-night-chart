@@ -1,8 +1,9 @@
 name: Night chart watcher (backup)
 
 # The same watcher as on my laptop (github.com/aryasm13/tds, GA6/02), minus the AI fallback, in case the
-# laptop is asleep when a chart opens. Each run polls for about 5h45m; the schedule keeps one more run
-# queued behind it, so there is no gap. It stops for good once the best score is 1 or GA6 closes.
+# laptop is asleep when a chart opens. Each run polls for about 5h45m and then starts the next run itself
+# (GitHub's schedule skipped hours at a time, so it is only a fallback). It stops for good once the best
+# score is 1 or GA6 closes.
 on:
   schedule:
     - cron: "13,43 * * * *"
@@ -14,6 +15,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   watch:
@@ -64,3 +66,9 @@ jobs:
           git -C report config user.email "175122823+aryasm13@users.noreply.github.com"
           cd tds/GA6/02
           python watch.py --no-agent --max-seconds 20700 --head-start 60
+
+      - name: Hand over to the next run
+        if: always() && steps.check.outputs.todo == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run watch.yml -R "${{ github.repository }}" --ref main
