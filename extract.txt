@@ -1,5 +1,5 @@
 EXTRACTION SCRIPT AND AGENT INSTRUCTIONS
-Generated 2026-12-17 03:06:54 IST for: automatic, consensus
+Generated 2026-12-17 03:09:52 IST for: automatic, consensus
 
 Reproduce: put your exam email and quizSign in _private/config.json, then run
     python watch.py            # polls every 30 s and solves when a chart opens
