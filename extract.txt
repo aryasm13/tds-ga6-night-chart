@@ -1,5 +1,5 @@
 EXTRACTION SCRIPT AND AGENT INSTRUCTIONS
-Generated 2026-12-17 05:14:12 IST for: Decoded the per-point tooltip PNG images embedded in the page script and read the digits
+Generated 2026-12-17 05:14:39 IST for: Decoded the per-point tooltip PNG images embedded in the page script and read the digits
 
 Reproduce: put your exam email and quizSign in _private/config.json, then run
     python watch.py            # polls every 30 s and solves when a chart opens
