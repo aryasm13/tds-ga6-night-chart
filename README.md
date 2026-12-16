@@ -23,5 +23,5 @@ in [aryasm13/tds](https://github.com/aryasm13/tds/tree/main/GA6/02).
 
 - Assignment: `2028981dec1f50f24bfe5109`
 - Values: 12 date codes, whole dollars
-- Generated: 2026-12-17 04:27:31 IST
-- Method: automatic, consensus
+- Generated: 2026-12-17 05:14:12 IST
+- Method: Decoded the per-point tooltip PNG images embedded in the page script and read the digits
