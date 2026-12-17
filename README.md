@@ -16,12 +16,4 @@ at odd hours for a short time. There is no CSV, so an agent on my laptop does it
 In case the laptop is asleep, `.github/workflows/watch.yml` runs the same watcher on GitHub Actions
 (without the AI fallback) and gives the laptop a one-minute head start on each window.
 
-`extract.txt` holds the full extraction code and the agent instructions for this commit. The code lives
-in [aryasm13/tds](https://github.com/aryasm13/tds/tree/main/GA6/02).
-
-## This commit
-
-- Assignment: `2028981dec1f50f24bfe5109`
-- Values: 12 date codes, whole dollars
-- Generated: 2026-12-17 05:14:39 IST
-- Method: Decoded the per-point tooltip PNG images embedded in the page script and read the digits
+`extract.txt` holds step-by-step extraction instructions and the browser hooks for this commit.
