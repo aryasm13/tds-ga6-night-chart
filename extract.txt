@@ -1,5 +1,5 @@
 EXTRACTION INSTRUCTIONS (for a person or another agent)
-Generated 2026-12-18 01:48:12 IST. Method for this report: Read digit images in each tooltip (both weeks, 12 dates); checked against bar buckets
+Generated 2026-12-18 01:52:40 IST. Method for this report: automatic, consensus
 
 Goal: the exact whole-dollar revenue for every date code (D01, D02, ...) on the chart, plus the
 assignment ID printed on the chart, written as report.json:
