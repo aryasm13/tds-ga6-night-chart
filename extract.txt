@@ -1,5 +1,5 @@
 EXTRACTION INSTRUCTIONS (for a person or another agent)
-Generated 2026-12-17 11:38:27 IST. Method for this report: initial setup, before any chart opened
+Generated 2026-12-18 01:47:03 IST. Method for this report: automatic, consensus
 
 Goal: the exact whole-dollar revenue for every date code (D01, D02, ...) on the chart, plus the
 assignment ID printed on the chart, written as report.json:
